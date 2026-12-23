@@ -63,9 +63,17 @@ export async function post<T>(caminho: string, corpo: unknown): Promise<T> {
 }
 
 export async function put<T>(caminho: string, corpo: unknown): Promise<T> {
+  return enviarJson<T>("PUT", caminho, corpo);
+}
+
+export async function patch<T>(caminho: string, corpo: unknown): Promise<T> {
+  return enviarJson<T>("PATCH", caminho, corpo);
+}
+
+async function enviarJson<T>(metodo: "PUT" | "PATCH", caminho: string, corpo: unknown): Promise<T> {
   let resp: Response;
   try {
-    resp = await fetch(`${BASE}${caminho}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) });
+    resp = await fetch(`${BASE}${caminho}`, { method: metodo, headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) });
   } catch {
     throw new ApiErro(0, "rede", "Não foi possível falar com a API. Ela está rodando?");
   }

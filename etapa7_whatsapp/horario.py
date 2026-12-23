@@ -19,6 +19,12 @@ def dentro_da_janela(agora_utc: datetime, tz: str, limites: dict) -> bool:
     )
 
 
+def saudacao(agora_utc: datetime, tz: str) -> str:
+    """"bom dia" (5h-12h), "boa tarde" (12h-18h) ou "boa noite", no fuso da conta."""
+    hora = agora_utc.astimezone(ZoneInfo(tz)).hour
+    return "bom dia" if 5 <= hora < 12 else "boa tarde" if 12 <= hora < 18 else "boa noite"
+
+
 def proximo_inicio(agora_utc: datetime, tz: str, limites: dict) -> datetime:
     """Primeiro instante (UTC) com a janela aberta; se já aberta, o próprio `agora_utc`."""
     if dentro_da_janela(agora_utc, tz, limites):

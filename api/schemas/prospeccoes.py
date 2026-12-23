@@ -12,7 +12,7 @@ UFS_BRASIL = {
 class CriarLoteProspeccao(BaseModel):
     nicho_id: int
     uf: str = Field(min_length=2, max_length=2)
-    fonte: str = Field(default="osm", pattern="^(osm|apify|google_places)$")
+    fonte: str = Field(default="osm", pattern="^(osm|google_places)$")
     cidade: str | None = Field(default=None, max_length=120)
     raio_km: int | None = Field(default=None, ge=1, le=50)
     limite: int = Field(ge=1, le=500)

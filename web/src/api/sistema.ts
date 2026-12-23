@@ -47,3 +47,19 @@ export async function apiRespondendo(): Promise<boolean> {
     return false;
   }
 }
+
+export interface EstadoBackup {
+  pasta: string; quantidade: number; manter: number; atrasado: boolean; ultimo_erro: string | null; pg_dump_encontrado: boolean;
+  ultimo: { arquivo: string; em: string; tamanho_bytes: number; horas_atras: number } | null;
+}
+
+export const useBackup = () =>
+  useQuery({ queryKey: ["sistema", "backup"], queryFn: ({ signal }) => get<EstadoBackup>("/sistema/backup", {}, signal), refetchInterval: 60_000, retry: false });
+
+export function useFazerBackup() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => post<{ ok: boolean; erro?: string; arquivo?: string; estado: EstadoBackup }>("/sistema/backup", {}),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["sistema", "backup"] }),
+  });
+}

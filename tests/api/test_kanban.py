@@ -75,8 +75,11 @@ def test_corrida_real_apenas_uma_escrita_vence(client, fab, db):
     e = fab.empresa("Epsilon")
     f1 = fab.funil(e, "encontrada", dias=-1)
     db.commit()
+    # Ids lidos ANTES das threads: depois do commit os objetos expiram e ler e.id dentro delas recarregava pela mesma
+    # sessão do teste ao mesmo tempo ("concurrent operations are not permitted"), uma falha do teste, não da API.
+    empresa_id, funil_id = e.id, f1.id
     with ThreadPoolExecutor(max_workers=6) as ex:
-        resultados = list(ex.map(lambda d: _post(client, e.id, d, f1.id).status_code,
+        resultados = list(ex.map(lambda d: _post(client, empresa_id, d, funil_id).status_code,
                                  ["qualificada", "contatada", "venda", "perdida", "proposta", "respondeu"]))
     assert sorted(resultados) == [200, 409, 409, 409, 409, 409]
     db.expire_all()

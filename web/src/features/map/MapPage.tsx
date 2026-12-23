@@ -1,8 +1,10 @@
+import { motion } from "framer-motion";
 import type L from "leaflet";
 import { useMemo, useState } from "react";
 import { useMapaLeads } from "../../api/hooks";
 import type { Bbox, PontoMapa } from "../../api/types";
 import { ActiveFilterChips, GlobalFilterBar } from "../../components/GlobalFilterBar";
+import { SPRING_SNAPPY } from "../../components/motion";
 import { ErroBox } from "../../components/states";
 import { COR_COLUNA, COR_FAIXA, ROTULO_COLUNA, ROTULO_FAIXA } from "../../lib/cores";
 import { paramsApi, useFiltros } from "../../lib/filtros";
@@ -34,12 +36,12 @@ function MapLegend({ modo }: { modo: ModoCor }) {
 function MapColorModeControl({ modo, onChange }: { modo: ModoCor; onChange: (m: ModoCor) => void }) {
   return (
     <div role="group" aria-label="Colorir por" className="segmentado">
-      <button className={modo === "estagio" ? "ativo" : ""} aria-pressed={modo === "estagio"} onClick={() => onChange("estagio")}>
-        Cor por estágio
-      </button>
-      <button className={modo === "score" ? "ativo" : ""} aria-pressed={modo === "score"} onClick={() => onChange("score")}>
-        Cor por score
-      </button>
+      {(["estagio", "score"] as const).map((m) => (
+        <button key={m} className={modo === m ? "ativo" : ""} aria-pressed={modo === m} onClick={() => onChange(m)}>
+          {modo === m && <motion.span layoutId="mapa-seg-pill" className="seg-bg" transition={SPRING_SNAPPY} aria-hidden="true" />}
+          <span className="seg-txt">{m === "estagio" ? "Cor por estágio" : "Cor por score"}</span>
+        </button>
+      ))}
     </div>
   );
 }
@@ -63,6 +65,13 @@ export function MapPage() {
 
   return (
     <>
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">Geolocalização</span>
+          <h2 className="page-title">Mapa de Prospecção</h2>
+        </div>
+      </div>
+
       <GlobalFilterBar extras />
       <ActiveFilterChips />
       {error && <ErroBox erro={error} onTentar={() => refetch()} />}

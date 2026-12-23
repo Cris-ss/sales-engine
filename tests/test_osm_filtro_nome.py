@@ -8,8 +8,8 @@ from etapa1_busca.osm_client import FILTRO_EM_TAGS, NOME_EXCLUIR, NOME_REGEX, TA
 
 CLINICAS = [
     "Consultório Médico Exemplo", "Clinica Médica", "Gastroenterologia", "Pneumologia e Alergia", "Proctologia", "Cardiologia",
-    "Oftalmologia", "Urologia", "Pediatria", "Ortopedia", "Ginecologia", "Otorrinolaringologia", "MedCidade consultas médicas",
-    "Clinica Doutor Certo", "Dr Fulano Exemplo - Cardiologista Intervencionista", "Clínica Otorrino Exemplo", "Clínica Dr. Exemplo",
+    "Oftalmologia", "Urologia", "Pediatria", "Ortopedia", "Ginecologia", "Otorrinolaringologia", "Exemplo consultas médicas",
+    "Clinica Doutor Exemplo", "Dr Fulano Exemplo - Cardiologista Intervencionista", "Clínica Otorrino Exemplo", "Clínica Dr. Exemplo",
     "Consultórios Médicos Exemplo",
 ]
 NAO_CLINICAS = ["Laboratório Exemplo", "Laboratório de Analises Clínicas", "UBS Unidade de Saúde 03 - Bairro Exemplo", "Centro de Saúde nº 05 de Bairro Exemplo", "Fisio Exemplo", "Saúde Exemplo"]

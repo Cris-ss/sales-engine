@@ -1,4 +1,5 @@
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from "@tanstack/react-table";
+import { ArrowDown, ArrowUp, ExternalLink, MessageCircle, Search } from "lucide-react";
 import { useMemo } from "react";
 import type { LeadResumo } from "../../api/types";
 import { ChannelBadges, EmailStatusBadge, ScoreBadge, StageBadge } from "../../components/badges";
@@ -26,10 +27,12 @@ export function AcoesRapidas({ lead }: { lead: LeadResumo }) {
         title="Pesquisar no Google"
         aria-label={`Buscar ${lead.nome} no Google`}
       >
-        🔍 Buscar
+        <Search size={11} aria-hidden="true" /> Buscar
       </a>
       {lead.site_url && (
-        <a className="btn btn-pequeno" href={lead.site_url} target="_blank" rel="noopener noreferrer" aria-label={`Abrir site de ${lead.nome}`}>Site ↗</a>
+        <a className="btn btn-pequeno" href={lead.site_url} target="_blank" rel="noopener noreferrer" aria-label={`Abrir site de ${lead.nome}`}>
+          Site <ExternalLink size={11} aria-hidden="true" />
+        </a>
       )}
       <button
         className="btn btn-pequeno"
@@ -44,7 +47,7 @@ export function AcoesRapidas({ lead }: { lead: LeadResumo }) {
           }
         }}
       >
-        WhatsApp
+        <MessageCircle size={11} aria-hidden="true" /> WhatsApp
       </button>
     </span>
   );
@@ -62,21 +65,21 @@ export function LeadTable({ itens }: { itens: LeadResumo[] }) {
   const colunas = useMemo<ColumnDef<LeadResumo>[]>(
     () => [
       { id: "nome", header: "Empresa", cell: ({ row }) => (
-        <>
-        <button className="link" onClick={() => setLocal("lead", row.original.id)}>{titulo(row.original.nome)}</button>
-          {row.original.fonte === "manual_operador" && <span className="tag-origem" title="Cadastrado manualmente pelo operador (atalho do WhatsApp)"> manual</span>}
-        </>
+        <div className="cell-empresa">
+          <button className="link" onClick={() => setLocal("lead", row.original.id)}>{titulo(row.original.nome)}</button>
+          {row.original.fonte === "manual_operador" && <span className="tag-origem" title="Cadastrado manualmente pelo operador (atalho do WhatsApp)">manual</span>}
+        </div>
       ) },
-      { id: "nicho", header: "Nicho", cell: ({ row }) => row.original.nicho_nome },
-      { id: "local", header: "Município / UF", cell: ({ row }) => localidade(row.original.municipio, row.original.uf) },
+      { id: "nicho", header: "Nicho", cell: ({ row }) => <span className="cell-nicho">{row.original.nicho_nome}</span> },
+      { id: "local", header: "Município / UF", cell: ({ row }) => <span className="cell-local">{localidade(row.original.municipio, row.original.uf)}</span> },
       { id: "score", header: "Score", cell: ({ row }) => <ScoreBadge score={row.original.score} faixa={row.original.faixa_score} /> },
       { id: "estagio", header: "Estágio", cell: ({ row }) => <StageBadge lead={row.original} /> },
       { id: "canais", header: "Canais", cell: ({ row }) => <ChannelBadges lead={row.original} /> },
       { id: "email", header: "Email enviado", cell: ({ row }) => (
-        <>
+        <div className="cell-email">
           <EmailStatusBadge status={row.original.email_status} qtd={row.original.qtd_emails_enviados} />
-          {row.original.email_enviado_em && <div className="muted">{formatarDataHora(row.original.email_enviado_em)}</div>}
-        </>
+          {row.original.email_enviado_em && <div className="muted mono-data">{formatarDataHora(row.original.email_enviado_em)}</div>}
+        </div>
       ) },
       { id: "acoes", header: "Ações", cell: ({ row }) => <AcoesRapidas lead={row.original} /> },
     ],
@@ -98,11 +101,15 @@ export function LeadTable({ itens }: { itens: LeadResumo[] }) {
                   <th key={h.id} aria-sort={ativo ? (order === "asc" ? "ascending" : "descending") : undefined}>
                     {campo ? (
                       <button
-                        className="th-btn"
+                        className={`th-btn ${ativo ? "th-ativo" : ""}`}
                         onClick={() => setFiltros({ sort: campo, order: ativo && order === "desc" ? "asc" : "desc" })}
                       >
                         {flexRender(h.column.columnDef.header, h.getContext())}
-                        <span aria-hidden="true">{ativo ? (order === "asc" ? " ▲" : " ▼") : ""}</span>
+                        {ativo && (
+                          <span className="th-sort-ico" aria-hidden="true">
+                            {order === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />}
+                          </span>
+                        )}
                       </button>
                     ) : (
                       flexRender(h.column.columnDef.header, h.getContext())

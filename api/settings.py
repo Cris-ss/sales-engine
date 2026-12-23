@@ -11,7 +11,7 @@ RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(RAIZ, ".env"))
 
 HOST_PADRAO = "127.0.0.1"
-PORTA_PADRAO = 8000
+PORTA_PADRAO = 8010
 WEB_DIST = os.path.join(RAIZ, "web", "dist")
 
 

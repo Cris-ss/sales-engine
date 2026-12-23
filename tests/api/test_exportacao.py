@@ -35,13 +35,13 @@ def test_exporta_todos_os_filtrados_e_nao_so_a_pagina(client, fab, db):
 
 
 def test_identificadores_mantem_zeros_e_pontuacao_como_texto(client, fab, db):
-    fab.empresa("Zero", tel1="1199180999", tem_pelo_menos_um_canal=True, email_final="z@z.com")
+    fab.empresa("Zero", tel1="1198765432", tem_pelo_menos_um_canal=True, email_final="z@z.com")
     db.commit()
     _, cab, linhas = _csv(client)
     l = dict(zip(cab, linhas[0]))
     assert l["CNPJ"] == "00.000.000/0000-01"          # zeros à esquerda preservados
     assert l["CEP"] == "12345-678"
-    assert l["Telefone 1"] == "(11) 9918-0999"        # formato original da Receita (8 dígitos), sem inventar o 9
+    assert l["Telefone 1"] == "(11) 9876-5432"        # formato original da Receita (8 dígitos), sem inventar o 9
     assert l["Telefone apto a link WhatsApp (não verificado)"] == "sim"
 
 

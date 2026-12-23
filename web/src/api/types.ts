@@ -238,7 +238,7 @@ export interface LoteProspeccao {
   id: number;
   nicho_id: number;
   uf: string;
-  fonte: "osm" | "apify" | "google_places"; // google_places só em lotes históricos; não criável
+  fonte: "osm" | "apify" | "google_places"; // apify e google_places só em lotes históricos; não criáveis
   cidade: string | null;
   raio_km: number | null;
   limite: number;

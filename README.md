@@ -2,226 +2,140 @@
 
 # sales-engine
 
-Pipeline de prospecção B2B ponta a ponta: descoberta de empresas por
-segmento, enriquecimento e verificação de contato, qualificação por IA,
-primeiro contato por e-mail com warm-up de reputação, e uma etapa de
-WhatsApp assistida por IA (copiloto humano-no-loop ou automática,
-conforme configuração) — tudo sobre um único banco Postgres, com API e
-interface web para acompanhar o funil (lista, Kanban, mapa, métricas,
-exportação).
+[![testes](https://github.com/Cris-ss/sales-engine/actions/workflows/testes.yml/badge.svg)](https://github.com/Cris-ss/sales-engine/actions/workflows/testes.yml)
 
-Projeto pessoal de prospecção B2B, configurável por nicho
-(`config/nichos.yaml`). A política comercial (pacotes, preços,
-descontos) é definida em `etapa7_whatsapp/politica.py` — veja a seção
-"Política comercial" mais abaixo.
+Sistema de prospecção B2B: organiza leads em um funil e conduz conversas de venda pelo WhatsApp com ajuda de IA,
+sob controle de um operador. A IA escreve o texto; **o código decide o que pode ser enviado, para quem e por qual preço**.
+
+**Problema que resolve:** quem prospecta sozinho perde contatos em planilhas, esquece retornos e responde tarde. Aqui o
+lead entra por CSV, passa pelo funil, recebe o primeiro contato em ritmo limitado e a conversa fica registrada, com
+passagem para uma pessoa sempre que necessário.
+
+> Projeto pessoal, para um operador, rodando em `127.0.0.1` e sem login. Os nomes, telefones, preços e conversas deste
+> repositório são inventados.
+
+## Telas
+
+Imagens feitas com o banco de demonstração (`scripts/popular_demo.py`).
+
+**Conversa com a IA:** proposta vigente, controle da conversa e botões para assumir, pausar ou bloquear.
+
+![Caixa de entrada do WhatsApp](docs/img/whatsapp.png)
+
+**Funil:** cada mudança acrescenta uma linha ao histórico; nada é sobrescrito.
+
+![Quadro Kanban](docs/img/funil.png)
+
+**Carteira de leads e métricas**
+
+![Lista de leads](docs/img/leads.png)
+![Métricas](docs/img/metricas.png)
 
 ## Arquitetura
 
-```
-Etapa 1 — Busca            CNPJ ativo por CNAE (Receita Federal via Apify)
-Etapa 2 — Validação         Google Places (existe? telefone/endereço batem?) + scraping do site (email / form)
-Etapa 3 — Scoring           Fit do lead por IA (DeepSeek), a partir do conteúdo do site e do nicho
-Etapa 4 — E-mail            Geração do e-mail de primeiro contato por IA (DeepSeek)
-Etapa 5 — Envio             SMTP com curva de warm-up por data (evita queimar reputação de domínio novo)
-Etapa 6 — WhatsApp manual   Gera link wa.me para abertura manual (sem automação)
-Etapa 7 — WhatsApp com IA   Copiloto (sugere, operador aprova e envia) ou automático (gateway envia), com política comercial versionada
-```
-
-```
-                       CNPJ (nome + cidade + UF, via CNAE)
-                                    │
-                          Google Places Text Search
-                                    │
-                  telefone OU rua batem com a Receita?
-                    │ sim                        │ não
-           Google Place Details            descartado
-             extrai "website"           (fica só telefone da Receita)
-                    │
-              tem website?
-           │ sim              │ não
-    scraper de contato   fica só o telefone
-   (email / form)          verificado
+```mermaid
+flowchart LR
+    CSV[CSV de leads] --> IMP[Importação] --> DB[(PostgreSQL)]
+    UI[Interface React] <--> API[API FastAPI] <--> DB
+    DB <--> W[Worker Python] <--> LLM[LLM DeepSeek]
+    DB <--> G[Gateway Node + Baileys] <--> WA[WhatsApp]
+    DB <--> P[Prévias de site] --> OP{Operador aprova} --> CF[Cloudflare]
 ```
 
-A verificação contra os dados da Receita é obrigatória: parte dos
-resultados do Google Places são falsos positivos (nome parecido,
-endereço/telefone diferentes).
+| Parte | Tecnologia | Responsabilidade |
+|---|---|---|
+| Interface | React, TypeScript, Vite | leads, Kanban, mapa, métricas, conversas, tela de sistema |
+| API | FastAPI, SQLAlchemy, Alembic | regras do funil, autorização de números, política comercial, exportação |
+| Worker | Python | lê eventos, chama o LLM, valida a resposta e grava na fila de saída |
+| Gateway | Node, TypeScript, Baileys | mantém a sessão do WhatsApp e envia a fila de saída |
+| Prévias | Python, Claude Code, Cloudflare | gera a prévia de um site; só publica depois de aprovada |
 
-### Etapa 7 — WhatsApp
+Worker e gateway não se chamam: conversam pelo PostgreSQL. O worker nunca envia e o gateway nunca decide o conteúdo.
 
-A etapa mais elaborada do pipeline. Três processos coordenados por um
-único Postgres:
+## Decisões técnicas
 
-| Processo | O que faz |
+- **O preço não vem da IA.** O modelo escolhe o pacote; `calcular_orcamento` faz a conta com a política versionada. Um
+  valor no texto que não bate com o catálogo ou a proposta reprova a resposta ([decisao.py](etapa7_whatsapp/decisao.py)).
+- **Fila de saída no banco (transactional outbox).** Resposta e mudança de estado são gravadas na mesma transação. Se o
+  processo cai no meio do envio, a mensagem vira "incerta" e nunca é reenviada às cegas.
+- **Checagem repetida no instante do envio.** Entre gerar e enviar, o cliente pode pedir para parar. Por isso as travas
+  existem no worker ([guards.py](etapa7_whatsapp/guards.py)) e de novo no gateway
+  ([guard.ts](services/whatsapp-gateway/src/guard.ts)).
+- **Texto do cliente é dado, não instrução.** O prompt separa os dois, e as regras críticas ficam no código, fora do
+  alcance de uma tentativa de prompt injection.
+- **Concorrência no funil.** A tela envia a versão que viu; a API trava a linha (`FOR UPDATE`) e responde `409` se outra
+  mudança chegou antes.
+- **Sessão do WhatsApp criptografada** no banco (AES-256-GCM), com a chave fora dele.
+
+## WhatsApp: integração não oficial e proteções contra spam
+
+O gateway usa [Baileys](https://github.com/WhiskeySockets/Baileys), uma biblioteca **não oficial** que se conecta como o
+WhatsApp Web. Ela não tem vínculo com a Meta nem aprovação dela; o uso pode violar os termos do WhatsApp e levar ao
+bloqueio do número. Para uso comercial, o caminho correto é a WhatsApp Business Platform, a API oficial.
+
+O projeto não foi feito para disparo em massa:
+
+- **Autorização por número:** nada é iniciado sem o operador autorizar aquele telefone. Receber mensagem não autoriza.
+- **Pedido de parada:** bloqueia o contato em todos os números conectados e cancela o que estava na fila.
+- **Limites:** novos contatos por dia (10 na política de exemplo), intervalo entre eles, mensagens por minuto, respostas
+  por conversa e horário comercial.
+- **Copiloto por padrão:** a IA só sugere, e o operador envia. O envio automático precisa ser ligado na política.
+- **Parada de emergência** pela interface e por arquivo local, que funciona mesmo com a API fora.
+- **Modo seguro:** se o WhatsApp sinaliza excesso, os primeiros contatos param; no terceiro sinal, só o operador libera.
+
+Os limites reduzem abuso, mas não garantem conformidade: consentimento e LGPD são responsabilidade de quem opera.
+
+## Testes
+
+O [GitHub Actions](.github/workflows/testes.yml) roda tudo sem segredos: WhatsApp e LLM são substituídos por versões falsas.
+
+| Conjunto | Testes |
 |---|---|
-| **API** (FastAPI) | autorização de números, política comercial, comandos, caixa de entrada (`/api/v1/whatsapp/*`) |
-| **Worker** (Python) | ingere eventos, decide o escopo da conversa, chama o LLM (DeepSeek) e grava a saída |
-| **Gateway** (Node + Baileys) | sessão do WhatsApp, eventos brutos, envio da fila de saída |
+| Python (regras, API, fila, jornadas completas de conversa) | 634 |
+| Gateway (travas em SQL, ritmo, fila de saída) | 60 |
+| Interface no navegador, com Playwright | 37 |
 
-Pontos de design:
+Os testes recusam qualquer banco cujo nome não termine em `_test`. Detalhes em [docs/testes.md](docs/testes.md).
 
-- **Modo copiloto por padrão**: o modelo só *sugere* uma resposta; um
-  humano revisa, edita se quiser e envia manualmente pelo próprio
-  WhatsApp. O modo automático (o gateway envia direto) é opt-in e por
-  política, nunca hardcoded.
-- **Preço nunca vem do modelo de linguagem.** O LLM escolhe pacote e
-  itens; o valor final é sempre calculado por um módulo à parte, e
-  qualquer preço que apareça no texto gerado é validado contra esse
-  módulo antes de sair — se não bater, a resposta é descartada e a
-  conversa escala para um humano.
-- **Autorização explícita por número**: o sistema nunca inicia contato
-  automatizado sem um operador autorizar aquele telefone; trocar o
-  telefone do cadastro não herda autorização.
-- **Guardrails de conteúdo**: horário comercial, limite de novos
-  contatos por dia, limite de desconto, "já paguei" nunca vira
-  confirmação de pagamento (não existe esse campo), aceite fica
-  registrado mas contrato/pagamento seguem fora do sistema.
-- **Kill switch** local (arquivo `PAUSA` em `services/whatsapp-gateway/`)
-  interrompe o envio automatizado sem depender da API estar de pé.
+## Ver a interface com dados inventados
 
-Mais detalhes de operação em [`docs/whatsapp-etapa7.md`](docs/whatsapp-etapa7.md).
-
-#### Política comercial
-
-`etapa7_whatsapp/politica.py` define a política comercial — pacotes,
-preços, regras de desconto e o cálculo do orçamento — seguindo a
-interface documentada em
-[`etapa7_whatsapp/politica.example.py`](etapa7_whatsapp/politica.example.py)
-(assinaturas de função, o que cada uma deve fazer e garantir). Para
-usar a etapa 7, copie o exemplo para `politica.py` e implemente a
-política do seu negócio; o texto do prompt de atendimento segue o
-mesmo modelo, em `etapa7_whatsapp/roteiro.py` (veja
-`roteiro.example.py`). A etapa 7 é registrada na API quando esse
-módulo está presente; o restante (leads, Kanban, mapa, métricas,
-exportação) não depende dele.
-
-## Interface web
-
-Uma tela sobre o mesmo banco para acompanhar o funil: lista com filtros,
-Kanban por estágio, mapa dos leads geolocalizados, métricas de conversão
-por nicho/cidade e exportação (CSV/XLSX). Detalhes em
-[`docs/web-interface.md`](docs/web-interface.md).
-
-## Stack técnica
-
-| Camada | Tecnologia |
-|---|---|
-| Linguagem principal | Python 3.11 |
-| API | FastAPI |
-| Banco | PostgreSQL + SQLAlchemy + Alembic (migrações) |
-| Frontend | React + TypeScript + Vite |
-| WhatsApp | Node.js + Baileys (biblioteca não-oficial de WhatsApp Web) |
-| IA | DeepSeek (scoring, geração de e-mail, conversa de WhatsApp) |
-| Descoberta de empresas | Apify (actor de scraping de CNPJ) |
-| Verificação de local | Google Places API |
-| Scraping de site | Playwright (fallback para sites JS-heavy) |
-| Processos em produção | PM2 (API + worker + gateway) |
-| Testes | pytest (unitário + integração + e2e com Playwright) |
-
-## Rodando localmente
+Requer Python 3.11, Node 22 e PostgreSQL 16. Não precisa de WhatsApp nem de chave de IA.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-playwright install chromium
-cp .env.example .env        # preencha as variáveis (veja a tabela abaixo)
-alembic upgrade head
+cp etapa7_whatsapp/politica.example.py etapa7_whatsapp/politica.py
+cp etapa7_whatsapp/roteiro.example.py etapa7_whatsapp/roteiro.py
+(cd web && npm ci && npm run build)
+
+createdb sales_engine_demo
+export DATABASE_URL=postgresql+psycopg2://usuario:senha@127.0.0.1:5432/sales_engine_demo
+python -m scripts.popular_demo          # apaga e recria as tabelas; só aceita banco terminado em _demo
+uvicorn api.app:app --host 127.0.0.1 --port 8010
 ```
 
-### Variáveis de ambiente (`.env`)
+Abra `http://127.0.0.1:8010`. Para usar de verdade, veja [docs/operacao.md](docs/operacao.md).
 
-| Variável | Descrição |
-|---|---|
-| `DATABASE_URL` | Conexão Postgres |
-| `APIFY_TOKEN` | Token da conta Apify (actor de CNPJ) |
-| `GOOGLE_PLACES_API_KEY` | Places API (Text Search + Place Details) |
-| `DEEPSEEK_API_KEY` | Scoring, e-mail e conversa de WhatsApp |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | Envio de e-mail (etapa 5) |
-| `WARMUP_START_DATE` | Data do primeiro envio real; controla a curva de warm-up |
-| `WHATSAPP_AUTH_KEY` | Chave que criptografa a sessão do WhatsApp no banco |
-| `WHATSAPP_NOTIFICACAO_OPERADOR` | WhatsApp que recebe aviso de aceite comercial |
+## Limitações
 
-### Etapas 1–2 (descoberta e validação)
-
-```bash
-python main.py
-```
-
-1. Sincroniza os nichos definidos em `config/nichos.yaml`.
-2. Busca empresas ativas por CNAE via Apify e insere as novas (dedupe
-   por CNPJ). O plano gratuito da Apify limita a 100 itens por
-   execução — para volumes maiores, `CnpjClient.buscar_por_cnae_paginado`
-   pagina por UF.
-3. Para cada empresa sem validação: Google Places + verificação, e se
-   houver site confirmado, scraping de contato.
-
-### Etapas 3–5 (scoring, e-mail, envio)
-
-Executadas por seus próprios módulos, fora do `main.py`:
-
-```bash
-python -m etapa3_scoring.scoring
-python -m etapa4_email.email_writer
-python -m etapa5_envio.smtp_sender
-```
-
-### Etapa 6 — links de WhatsApp manuais
-
-```bash
-python -m etapa6_whatsapp.gerar_links --amostra 5
-```
-
-### Etapa 7 — WhatsApp com IA
-
-```bash
-# API
-uvicorn api.app:app --host 127.0.0.1 --port 8000
-
-# Worker
-python -m etapa7_whatsapp.worker
-
-# Gateway (uma vez: npm install)
-cd services/whatsapp-gateway && npm install && npm run build && npm start
-```
-
-Ou os três de uma vez via PM2 — veja [`docs/pm2.md`](docs/pm2.md).
-
-### Interface web
-
-```bash
-cd web && npm install && npm run build
-uvicorn api.app:app --host 127.0.0.1 --port 8000
-```
-
-### Testes
-
-```bash
-pytest                 # unitário + integração (etapas 1–6, API de leads/kanban/mapa/métricas/exportação)
-pytest tests/e2e        # ponta a ponta com Playwright (sobe a interface web)
-```
+- Sem login nem controle de acesso: só é seguro em `127.0.0.1`.
+- Baileys pode parar de funcionar quando o WhatsApp muda, e o número pode ser bloqueado.
+- A validação cobre preço, desconto, prazo e formato; um texto ruim, mas dentro das regras, ainda pode passar.
+- Os scripts de operação (PM2, app de desktop) são para Windows.
+- `politica.py` e `roteiro.py` usados na prática são privados; aqui há exemplos funcionais e fictícios.
+- As etapas antigas (`etapa1_busca`, `etapa2_validacao`, `etapa6_whatsapp`) continuam no código, mas o fluxo principal
+  hoje é CSV → fila → conversa.
 
 ## Estrutura
 
 ```
-sales-engine/
-├── config/
-│   └── nichos.yaml          # dores, argumentos e tom por nicho
-├── db/
-│   └── models.py            # schema SQLAlchemy (Postgres)
-├── migrations/               # Alembic
-├── etapa1_busca/             # Apify (CNPJ por CNAE)
-├── etapa2_validacao/         # Google Places + scraping de contato
-├── etapa3_scoring/           # fit do lead via IA
-├── etapa4_email/             # geração do e-mail de primeiro contato
-├── etapa5_envio/             # SMTP com warm-up
-├── etapa6_whatsapp/          # links wa.me manuais
-├── etapa7_whatsapp/          # copiloto/automação de WhatsApp com IA
-│   ├── politica.example.py  # interface da política comercial (implementada em politica.py)
-│   └── roteiro.example.py   # interface do texto do prompt (implementada em roteiro.py)
-├── services/whatsapp-gateway/  # gateway Node + Baileys
-├── api/                       # FastAPI
-├── web/                       # React + TypeScript
-├── maintenance/               # scripts de manutenção (geolocalização, prospecção adicional)
-└── main.py                    # orquestrador das etapas 1–2
+api/                          API FastAPI
+web/                          interface React
+etapa7_whatsapp/              worker: decisão, travas, política, fila, prévias
+services/whatsapp-gateway/    gateway Node + Baileys
+importacao/                   importação de leads por CSV
+migrations/                   Alembic
+tests/                        pytest (unidade, integração, e2e)
+desktop/, scripts/            início do sistema no Windows e dados de demonstração
 ```
+
+Licença [MIT](LICENSE). Efeitos visuais de terceiros: [LICENCAS_EFEITOS.md](etapa7_whatsapp/LICENCAS_EFEITOS.md).

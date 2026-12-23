@@ -1,5 +1,7 @@
+import { motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
-import { apiRespondendo, useAcaoProcesso, useAcaoTudo, useLogsProcesso, useProcessos, type Processo } from "../../api/sistema";
+import { apiRespondendo, useAcaoProcesso, useAcaoTudo, useBackup, useFazerBackup, useLogsProcesso, useProcessos, type Processo } from "../../api/sistema";
+import { SpotlightCard, staggerContainer, staggerItem } from "../../components/motion";
 import { Carregando, useToast } from "../../components/states";
 
 /*
@@ -88,16 +90,16 @@ export function SistemaPage() {
       {dados && !dados.pm2_disponivel && (
         <div className="wa-bloqueio" role="alert">
           <strong>PM2 indisponível.</strong> {dados.erro}
-          <p className="muted">Para usar esta tela, instale (uma vez) com <code>npm install -g pm2</code> e suba tudo com <code>pm2 start ecosystem.config.cjs</code> (veja docs/pm2.md).</p>
+          <p className="muted">Para usar esta tela, instale (uma vez) com <code>npm install -g pm2</code> e suba tudo com <code>pm2 start ecosystem.config.cjs</code> (veja docs/operacao.md).</p>
         </div>
       )}
       {proc.error && !reiniciandoApi && !dados && <div className="wa-bloqueio" role="alert">Não foi possível falar com a API.</div>}
 
       {dados?.pm2_disponivel && (
         <>
-          <div className="sis-grade">
+          <motion.div className="sis-grade" variants={staggerContainer} initial="hidden" animate="show">
             {dados.processos.map((p) => (
-              <div key={p.nome} className={`sis-cartao ${CLASSE_ESTADO[p.estado] ?? ""}`} data-processo={p.nome}>
+              <SpotlightCard key={p.nome} className={`sis-cartao ${CLASSE_ESTADO[p.estado] ?? ""}`} data-processo={p.nome} variants={staggerItem}>
                 <div className="sis-topo">
                   <strong>{p.rotulo}</strong>
                   <span className="sis-selo">{ROTULO_ESTADO[p.estado] ?? p.estado}</span>
@@ -121,9 +123,9 @@ export function SistemaPage() {
                 </div>
                 {p.nome === "sales-gateway" && <p className="muted">Reiniciar o gateway pode levar até ~30 s para voltar a “conectado”: é normal.</p>}
                 {p.nome === "sales-api" && <p className="muted">A API só pode ser reiniciada por aqui (parar deixaria você sem esta tela).</p>}
-              </div>
+              </SpotlightCard>
             ))}
-          </div>
+          </motion.div>
 
           <div className="wa-botoes">
             <button className="btn btn-perigo" disabled={tudo.isPending}
@@ -136,10 +138,47 @@ export function SistemaPage() {
             </button>
           </div>
 
+          <Backup />
+
           <Logs nome={selecionado} aoMudar={setSelecionado} processos={dados.processos} />
         </>
       )}
     </section>
+  );
+}
+
+function tamanho(b: number): string {
+  return b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
+}
+
+/** Selo do backup do banco: o worker faz um por dia sozinho; aqui dá para ver quando foi o último e fazer um na hora. */
+function Backup() {
+  const b = useBackup();
+  const fazer = useFazerBackup();
+  const toast = useToast();
+  const e = b.data;
+  if (!e) return null;
+  const quando = e.ultimo ? new Date(e.ultimo.em).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : null;
+  return (
+    <div className={`sis-backup ${e.atrasado || e.ultimo_erro ? "sis-backup-alerta" : ""}`} data-testid="backup">
+      <div>
+        <strong>Backup do banco</strong>{" "}
+        {e.ultimo
+          ? <span>último em <strong>{quando}</strong> ({tamanho(e.ultimo.tamanho_bytes)}) · {e.quantidade} de {e.manter} guardados</span>
+          : <span>nenhum backup ainda</span>}
+        {e.atrasado && e.ultimo && <span> · <strong>atrasado</strong> (mais de 36 h)</span>}
+        {e.ultimo_erro && <p className="sis-dica">Última tentativa falhou: {e.ultimo_erro}</p>}
+        {!e.pg_dump_encontrado && <p className="sis-dica">pg_dump não encontrado: defina PG_DUMP no .env (veja docs/operacao.md).</p>}
+        <p className="muted">Automático uma vez por dia enquanto o sistema está ligado. Pasta: <code>{e.pasta}</code></p>
+      </div>
+      <button className="btn" disabled={fazer.isPending}
+        onClick={() => fazer.mutate(undefined, {
+          onSuccess: (r) => toast(r.ok ? "ok" : "erro", r.ok ? "Backup feito." : `Backup falhou: ${r.erro}`),
+          onError: (err) => toast("erro", (err as Error).message),
+        })}>
+        {fazer.isPending ? "Fazendo backup…" : "Fazer backup agora"}
+      </button>
+    </div>
   );
 }
 

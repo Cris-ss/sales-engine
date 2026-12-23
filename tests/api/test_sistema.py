@@ -47,7 +47,7 @@ def test_status_dos_tres_processos_normalizado(client, pm2, monkeypatch):
     r = client.get("/api/v1/sistema/processos").json()
     assert r["pm2_disponivel"] is True
     por = {p["nome"]: p for p in r["processos"]}
-    assert list(por) == ["sales-api", "sales-worker", "sales-gateway"]
+    assert list(por) == ["sales-api", "sales-worker", "sales-gateway", "sales-previas"]
     assert (por["sales-api"]["estado"], por["sales-api"]["uptime_seg"], por["sales-api"]["memoria_mb"], por["sales-api"]["pid"]) == ("rodando", 65, 50.0, 123)
     assert por["sales-worker"]["estado"] == "parado" and por["sales-worker"]["uptime_seg"] is None
     assert por["sales-gateway"]["estado"] == "erro" and por["sales-gateway"]["reinicios"] == 10
@@ -103,7 +103,7 @@ def test_api_fora_do_pm2_nao_promete_reiniciar(client, monkeypatch):
 def test_parar_a_api_pela_tela_e_recusado_e_parar_tudo_mantem_a_api(client, pm2):
     assert client.post("/api/v1/sistema/processos/sales-api/parar").status_code == 409
     r = client.post("/api/v1/sistema/tudo/parar").json()
-    assert set(r["resultados"]) == {"sales-worker", "sales-gateway"} and r["api_mantida"] is True
+    assert set(r["resultados"]) == {"sales-worker", "sales-gateway", "sales-previas"} and r["api_mantida"] is True
     assert ["stop", "sales-api"] not in pm2.chamadas and ["stop", "sales-worker"] in pm2.chamadas and ["stop", "sales-gateway"] in pm2.chamadas
 
 
@@ -111,7 +111,7 @@ def test_iniciar_um_e_iniciar_tudo_usam_o_ecosystem(client, pm2):
     assert client.post("/api/v1/sistema/processos/sales-gateway/iniciar").json()["ok"] is True
     client.post("/api/v1/sistema/tudo/iniciar")
     inicios = [c for c in pm2.chamadas if c[0] == "start"]
-    assert [c[-1] for c in inicios] == ["sales-gateway", "sales-worker", "sales-gateway"]
+    assert [c[-1] for c in inicios] == ["sales-gateway", "sales-worker", "sales-gateway", "sales-previas"]
 
 
 @pytest.mark.parametrize("nome", ["sales-api; rm -rf /", "../../etc/passwd", "outro", "SALES-API", "all"])
@@ -154,3 +154,31 @@ def test_agendar_reinicio_usa_processo_desacoplado_com_atraso(monkeypatch):
     sv.agendar_reinicio_da_api(atraso_seg=2)
     cmd = chamadas[0]
     assert cmd[0] == "powershell" and "Start-Process" in cmd[-1] and "timeout /t 2" in cmd[-1] and "restart sales-api" in cmd[-1]
+
+
+def test_chamar_o_pm2_nao_abre_janela_de_terminal(monkeypatch):
+    """A API roda sob pythonw (sem console): sem CREATE_NO_WINDOW cada consulta ao pm2.cmd abria uma janela na tela,
+    e a tela Sistema consulta a cada 4 s."""
+    vistos = {}
+    monkeypatch.setattr(sv, "localizar_pm2", lambda: "pm2.cmd")
+    monkeypatch.setattr(sv.subprocess, "run", lambda cmd, **kw: vistos.update(kw) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    sv.executar_pm2(["jlist"])
+    assert vistos["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_todo_processo_filho_dos_servicos_sem_console_esconde_a_janela():
+    """API, worker e prévias rodam sob pythonw: qualquer subprocess sem flag de janela pisca um terminal na tela."""
+    import re
+    from pathlib import Path
+
+    raiz = Path(__file__).resolve().parents[2]
+    faltando = []
+    for arq in [*(raiz / "api").rglob("*.py"), *(raiz / "etapa7_whatsapp").glob("*.py")]:
+        texto = arq.read_text(encoding="utf-8")
+        for m in re.finditer(r"subprocess\.(run|Popen)\(", texto):
+            # a flag pode vir na própria chamada ou num `kwargs["creationflags"]` montado logo antes (prospeccao_service)
+            depois = texto[m.start(): m.start() + 600].split("\n\n")[0]
+            antes = texto[max(0, m.start() - 400): m.start()].split("\n\n")[-1]
+            if "creationflags" not in depois and 'kwargs["creationflags"]' not in antes:
+                faltando.append(f"{arq.relative_to(raiz)}:{texto[: m.start()].count(chr(10)) + 1}")
+    assert faltando == []

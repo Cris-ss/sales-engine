@@ -1,3 +1,4 @@
+import { FileText, Mail, MessageCircle } from "lucide-react";
 import type { EmailStatus, Faixa, LeadResumo } from "../api/types";
 
 const ROTULO_FAIXA: Record<Faixa, string> = {
@@ -22,8 +23,8 @@ const AJUDA_FAIXA: Record<Faixa, string> = {
 /** Sempre número + rótulo + ícone: a cor nunca é a única informação (daltonismo/impressão). */
 export function ScoreBadge({ score, faixa }: { score: number | null; faixa: Faixa }) {
   return (
-    <span className={`badge faixa-${faixa}`} title={AJUDA_FAIXA[faixa]}>
-      <span aria-hidden="true">{ICONE_FAIXA[faixa]}</span>{" "}
+    <span className={`badge badge-mono faixa-${faixa}`} title={AJUDA_FAIXA[faixa]}>
+      <span className="badge-sym" aria-hidden="true">{ICONE_FAIXA[faixa]}</span>
       {score === null ? ROTULO_FAIXA.sem_score : `${Math.round(score)} · ${ROTULO_FAIXA[faixa]}`}
     </span>
   );
@@ -33,11 +34,19 @@ export function ChannelBadges({ lead }: { lead: Pick<LeadResumo, "email_confirma
   const algum = lead.email_confirmado || lead.formulario_confirmado || lead.whatsapp_apto;
   return (
     <span className="badges">
-      {lead.email_confirmado && <span className="badge canal-email" title="Email confirmado pelo pipeline">✉ Email</span>}
-      {lead.formulario_confirmado && <span className="badge canal-form" title="Formulário de contato confirmado">▤ Formulário</span>}
+      {lead.email_confirmado && (
+        <span className="badge canal-email" title="Email confirmado pelo pipeline">
+          <Mail size={11} strokeWidth={2} aria-hidden="true" /> Email
+        </span>
+      )}
+      {lead.formulario_confirmado && (
+        <span className="badge canal-form" title="Formulário de contato confirmado">
+          <FileText size={11} strokeWidth={2} aria-hidden="true" /> Formulário
+        </span>
+      )}
       {lead.whatsapp_apto && (
         <span className="badge canal-wpp" title="Telefone em formato de celular. Isto NÃO comprova que há WhatsApp neste número.">
-          ☏ WhatsApp? <small>(não verificado)</small>
+          <MessageCircle size={11} strokeWidth={2} aria-hidden="true" /> WhatsApp? <small>(não verificado)</small>
         </span>
       )}
       {!algum && <span className="badge canal-nenhum">Sem canal</span>}
@@ -72,9 +81,13 @@ export function EmailStatusBadge({ status, qtd }: { status: EmailStatus; qtd?: n
 export function StageBadge({ lead }: { lead: Pick<LeadResumo, "estagio" | "estagio_derivado" | "coluna"> }) {
   const nome = lead.estagio.replace("_", " ");
   return (
-    <span className={`badge coluna-${lead.coluna}`} title={lead.estagio_derivado ? "Sem histórico no funil: estágio inferido (email enviado ⇒ contatada; senão encontrada). Nada foi gravado." : undefined}>
+    <span
+      className={`badge badge-stage coluna-${lead.coluna}`}
+      title={lead.estagio_derivado ? "Sem histórico no funil: estágio inferido (email enviado ⇒ contatada; senão encontrada). Nada foi gravado." : undefined}
+    >
+      <span className="stage-dot" aria-hidden="true" />
       {nome}
-      {lead.estagio_derivado && <span aria-label="derivado"> ᵈ</span>}
+      {lead.estagio_derivado && <span aria-label="derivado" className="derivado-mark"> ᵈ</span>}
     </span>
   );
 }

@@ -1,5 +1,5 @@
 @echo off
-rem Duplo clique: sobe Docker/Postgres + PM2 (API, worker, gateway) e abre http://127.0.0.1:8000
+rem Duplo clique: sobe Docker/Postgres + PM2 (API, worker, gateway) e abre http://127.0.0.1:8010
 rem Pode rodar de novo a qualquer momento: nao reinicia o que ja esta rodando.
 title Sales Engine - iniciando
 cd /d "%~dp0"

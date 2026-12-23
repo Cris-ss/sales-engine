@@ -47,7 +47,7 @@ def reiniciar(nome: str):
     if nome == sv.API:
         # Caso especial: a API reinicia a si mesma. Confirma ANTES de morrer; o reinício é disparado por um helper desacoplado.
         if not sv.api_esta_sob_pm2(_pm2(sv.listar_processos)):
-            raise ApiError(409, "api_fora_do_pm2", "A API não está rodando sob o PM2; reinicie-a manualmente (veja docs/pm2.md).")
+            raise ApiError(409, "api_fora_do_pm2", "A API não está rodando sob o PM2; reinicie-a manualmente (veja docs/operacao.md).")
         _pm2(sv.agendar_reinicio_da_api)
         return {"ok": True, "reiniciando": True, "processo": nome,
                 "mensagem": "Reinício da API disparado. Ela cai por alguns segundos; a página reconecta sozinha."}
@@ -72,6 +72,23 @@ def iniciar(nome: str):
 def parar_tudo():
     """Para o worker e o gateway. A API fica no ar de propósito (é ela que serve esta tela)."""
     return {"resultados": {n: _pm2(sv.parar, n) for n in sv.PROCESSOS if n != sv.API}, "api_mantida": True}
+
+
+@router.get("/backup")
+def backup_estado():
+    from api.services import backup_service
+
+    return backup_service.estado()
+
+
+@router.post("/backup")
+def backup_agora():
+    """Faz um backup na hora (o worker já faz um por dia sozinho). Devolve o resultado e o estado atualizado."""
+    from api import settings
+    from api.services import backup_service
+
+    r = backup_service.fazer_backup(settings.database_url())
+    return {**r, "estado": backup_service.estado()}
 
 
 @router.post("/tudo/iniciar")

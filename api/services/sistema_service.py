@@ -27,6 +27,7 @@ PROCESSOS: dict[str, dict[str, str]] = {
     "sales-api": {"rotulo": "API (interface e endpoints)", "log": "api"},
     "sales-worker": {"rotulo": "Worker (IA e tarefas do WhatsApp)", "log": "worker"},
     "sales-gateway": {"rotulo": "Gateway (conexão com o WhatsApp)", "log": "gateway"},
+    "sales-previas": {"rotulo": "Prévias de site (Claude Code)", "log": "previas"},
 }
 API = "sales-api"
 TIMEOUT_PM2 = 30
@@ -50,8 +51,11 @@ def executar_pm2(args: list[str], timeout: int = TIMEOUT_PM2) -> subprocess.Comp
     """Único ponto que chama o pm2. Os testes trocam esta função por uma falsa."""
     pm2 = localizar_pm2()
     if pm2 is None:
-        raise Pm2Indisponivel("PM2 não encontrado. Instale com `npm install -g pm2` (veja docs/pm2.md) ou defina PM2_BIN.")
-    return subprocess.run([pm2, *args], cwd=str(RAIZ), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        raise Pm2Indisponivel("PM2 não encontrado. Instale com `npm install -g pm2` (veja docs/operacao.md) ou defina PM2_BIN.")
+    # CREATE_NO_WINDOW: a API roda sob pythonw (sem console); sem esta flag cada chamada ao pm2.cmd abria uma janela de
+    # terminal na tela, e a tela Sistema consulta o PM2 a cada 4 s (janelas piscando sem parar enquanto ela estava aberta).
+    return subprocess.run([pm2, *args], cwd=str(RAIZ), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _json_do_jlist(texto: str) -> list[dict[str, Any]]:

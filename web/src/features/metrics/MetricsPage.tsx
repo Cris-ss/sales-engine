@@ -1,20 +1,23 @@
+import { motion } from "framer-motion";
 import { Bar, BarChart, CartesianGrid, LabelList, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { useConversao, useMetricasFunil, useMetricasResumo } from "../../api/hooks";
 import type { Conversao, ConversaoItem } from "../../api/types";
 import { ActiveFilterChips, GlobalFilterBar } from "../../components/GlobalFilterBar";
 import { MetricDefinitionTooltip } from "../../components/MetricDefinitionTooltip";
+import { AnimatedNumber, SpotlightCard, staggerContainer, staggerItem } from "../../components/motion";
 import { Carregando, ErroBox } from "../../components/states";
 import { paramsApi, useFiltros } from "../../lib/filtros";
 import { pct } from "../../lib/format";
 
-function Kpi({ rotulo, valor, definicao }: { rotulo: string; valor: number | undefined; definicao: string }) {
+function Kpi({ rotulo, valor, definicao, destaque }: { rotulo: string; valor: number | undefined; definicao: string; destaque?: boolean }) {
   return (
-    <div className="kpi">
-      <div className="kpi-valor">{valor === undefined ? "…" : valor.toLocaleString("pt-BR")}</div>
+    <SpotlightCard className={`kpi ${destaque ? "kpi-destaque" : ""}`} variants={staggerItem}>
+      <div className="kpi-valor"><AnimatedNumber value={valor} /></div>
       <div className="kpi-rotulo">
-        {rotulo} <MetricDefinitionTooltip texto={definicao} />
+        <span>{rotulo}</span>
+        <MetricDefinitionTooltip texto={definicao} />
       </div>
-    </div>
+    </SpotlightCard>
   );
 }
 
@@ -57,12 +60,19 @@ export function MetricsPage() {
 
   return (
     <>
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">Inteligência comercial</span>
+          <h2 className="page-title">Métricas &amp; Conversão</h2>
+        </div>
+      </div>
+
       <GlobalFilterBar extras />
       <ActiveFilterChips />
       {resumo.error && <ErroBox erro={resumo.error} onTentar={() => resumo.refetch()} />}
 
       <h2>Visão geral</h2>
-      <div className="kpis">
+      <motion.div className="kpis" variants={staggerContainer} initial="hidden" animate="show">
         <Kpi rotulo="Empresas" valor={resumo.data?.total_empresas} definicao={d.total_empresas ?? ""} />
         <Kpi rotulo="Com email confirmado" valor={resumo.data?.com_email_confirmado} definicao={d.com_email_confirmado ?? ""} />
         <Kpi rotulo="Com formulário" valor={resumo.data?.com_formulario} definicao={d.com_formulario ?? ""} />
@@ -70,20 +80,22 @@ export function MetricsPage() {
         <Kpi rotulo="Com score" valor={resumo.data?.com_score} definicao={d.com_score ?? ""} />
         <Kpi rotulo="Empresas com email enviado" valor={resumo.data?.empresas_com_email_enviado} definicao={d.empresas_com_email_enviado ?? ""} />
         <Kpi rotulo="Mensagens de email enviadas" valor={resumo.data?.mensagens_email_enviadas} definicao={d.mensagens_email_enviadas ?? ""} />
-        <Kpi rotulo="Em Ganho (atual)" valor={resumo.data?.em_ganho_atual} definicao={d.em_ganho_atual ?? ""} />
-      </div>
+        <Kpi rotulo="Em Ganho (atual)" valor={resumo.data?.em_ganho_atual} definicao={d.em_ganho_atual ?? ""} destaque />
+      </motion.div>
 
       <div className="graficos">
         <section>
           <h2>Onde os leads estão hoje <MetricDefinitionTooltip texto={funil.data?.definicoes.atual ?? ""} /></h2>
           {funil.data ? (
             <ResponsiveContainer width="100%" height={280}>
-              <BarChart data={funil.data.atual} layout="vertical" margin={{ left: 30, right: 30 }}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis type="number" allowDecimals={false} />
-                <YAxis type="category" dataKey="rotulo" width={110} />
+              <BarChart data={funil.data.atual} layout="vertical" margin={{ left: 20, right: 32, top: 6, bottom: 6 }}>
+                <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} axisLine={false} tickLine={false} />
+                <YAxis type="category" dataKey="rotulo" width={115} axisLine={false} tickLine={false} />
                 <Tooltip />
-                <Bar dataKey="total" name="Empresas (atual)" fill="#2b6cb0"><LabelList dataKey="total" position="right" /></Bar>
+                <Bar dataKey="total" name="Empresas (atual)" fill="#e4e4e7" radius={[0, 5, 5, 0]} barSize={20}>
+                  <LabelList dataKey="total" position="right" fill="#a1a1aa" fontSize={12} />
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           ) : <Carregando />}
@@ -94,12 +106,14 @@ export function MetricsPage() {
           <h2>Já passaram por cada estágio <MetricDefinitionTooltip texto={funil.data?.definicoes.historico_passagem ?? ""} /></h2>
           {funil.data ? (
             <ResponsiveContainer width="100%" height={280}>
-              <BarChart data={funil.data.historico_passagem} layout="vertical" margin={{ left: 30, right: 30 }}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis type="number" allowDecimals={false} />
-                <YAxis type="category" dataKey="rotulo" width={110} />
+              <BarChart data={funil.data.historico_passagem} layout="vertical" margin={{ left: 20, right: 32, top: 6, bottom: 6 }}>
+                <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} axisLine={false} tickLine={false} />
+                <YAxis type="category" dataKey="rotulo" width={115} axisLine={false} tickLine={false} />
                 <Tooltip />
-                <Bar dataKey="empresas_distintas" name="Empresas distintas" fill="#6b46c1"><LabelList dataKey="empresas_distintas" position="right" /></Bar>
+                <Bar dataKey="empresas_distintas" name="Empresas distintas" fill="#34d399" radius={[0, 5, 5, 0]} barSize={20}>
+                  <LabelList dataKey="empresas_distintas" position="right" fill="#a1a1aa" fontSize={12} />
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           ) : <Carregando />}

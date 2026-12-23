@@ -49,6 +49,13 @@ export function KanbanPage() {
 
   return (
     <>
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">Pipeline comercial</span>
+          <h2 className="page-title">Quadro Kanban</h2>
+        </div>
+      </div>
+
       <GlobalFilterBar />
       <ActiveFilterChips />
       <p className="muted nota-kanban">
