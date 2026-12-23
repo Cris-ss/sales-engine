@@ -1,5 +1,5 @@
 /**
- * PM2: sobe API + worker + gateway com um comando (`pm2 start ecosystem.config.cjs`). Veja docs/pm2.md.
+ * PM2: sobe API + worker + gateway com um comando (`pm2 start ecosystem.config.cjs`). Veja docs/operacao.md.
  *
  * - Python: usa o interpretador do .venv DIRETO (não precisa ativar o ambiente virtual).
  * - Reinício automático SÓ em caso de crash. Nada sobe sozinho ao ligar o computador (não usamos `pm2 startup`/`pm2 save`).
@@ -8,9 +8,12 @@
 const path = require("path");
 
 const RAIZ = __dirname;
-const PYTHON = path.join(RAIZ, ".venv", "Scripts", "python.exe");
+// pythonw.exe (não python.exe): quando o PM2 é iniciado sem console (pelo app de desktop), o Windows abriria
+// uma janela de terminal para cada processo Python; fechar essa janela matava a API/worker. O pythonw nunca
+// cria console; stdout/stderr continuam indo para os logs do PM2.
+const PYTHON = path.join(RAIZ, ".venv", "Scripts", "pythonw.exe");
 const LOGS = path.join(RAIZ, "logs");
-const PORTA_API = process.env.SALES_API_PORT || "8000"; // só o teste de infraestrutura muda isto
+const PORTA_API = process.env.SALES_API_PORT || "8010"; // só o teste de infraestrutura muda isto
 
 // Política de reinício: cai -> sobe de novo com espera crescente (1 s, 2 s, 4 s... até 15 s); depois de 10 falhas seguidas
 // (processo que morre em menos de 15 s) o PM2 desiste e mostra "errored" em vez de ficar em loop infinito.
@@ -51,6 +54,17 @@ module.exports = {
       env: PY_ENV,
       ...REINICIO,
       ...logs("worker"),
+    },
+    {
+      // Fila de prévias de site: gera pelo Claude Code (assinatura). Nada é enviado ao cliente sem a sua aprovação.
+      name: "sales-previas",
+      script: PYTHON,
+      args: "-m etapa7_whatsapp.previas",
+      interpreter: "none",
+      cwd: RAIZ,
+      env: PY_ENV,
+      ...REINICIO,
+      ...logs("previas"),
     },
     {
       name: "sales-gateway",

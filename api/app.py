@@ -2,7 +2,7 @@
 do pipeline; NÃO executa etapas do pipeline nem dispara emails.
 
 Rodar (a partir da raiz do projeto):
-    uvicorn api.app:app --host 127.0.0.1 --port 8000
+    uvicorn api.app:app --host 127.0.0.1 --port 8010
 """
 
 from __future__ import annotations
@@ -63,7 +63,9 @@ def _servir_frontend(app: FastAPI) -> None:
         arquivo = os.path.join(dist, caminho)
         if caminho and os.path.isfile(arquivo):
             return FileResponse(arquivo)
-        return FileResponse(os.path.join(dist, "index.html"))
+        # index.html sempre revalidado: depois de um `npm run build` a tela nova aparece sem precisar limpar cache
+        # (os arquivos de /assets têm hash no nome e podem ficar em cache).
+        return FileResponse(os.path.join(dist, "index.html"), headers={"Cache-Control": "no-cache"})
 
 
 app = create_app()

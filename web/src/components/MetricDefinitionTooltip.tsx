@@ -1,3 +1,4 @@
+import { Info } from "lucide-react";
 import { useId, useState } from "react";
 
 /** "ⓘ" acessível: abre com foco, hover ou clique; a definição fica sempre acessível ao leitor de tela. */
@@ -16,7 +17,7 @@ export function MetricDefinitionTooltip({ texto }: { texto: string }) {
         onFocus={() => setAberto(true)}
         onBlur={() => setAberto(false)}
       >
-        ⓘ
+        <Info size={13} strokeWidth={1.8} aria-hidden="true" />
       </button>
       <span id={id} role="tooltip" className={`tip-box ${aberto ? "aberto" : ""}`}>
         {texto}

@@ -21,7 +21,7 @@ def _seed(fab, db, extras=0):
     """Dados sintéticos com casos que importam. Retorna ids nomeados."""
     ids = {}
     # Alfa: PR, score alto, email JÁ ENVIADO (data real 01/09/2026 09:00 em São Paulo), telefone celular apto
-    a = fab.empresa("Alfa Contabil", tel1="1199180999", email_final="a@alfa.com", tem_pelo_menos_um_canal=True, site_url="http://alfa.example")
+    a = fab.empresa("Alfa Contabil", tel1="1198765432", email_final="a@alfa.com", tem_pelo_menos_um_canal=True, site_url="http://alfa.example")
     fab.score(a, 75, dores_identificadas="Sobrecarga operacional", justificativa="Escritório com sinal claro")
     fab.contato(a, status="enviado", ok=True, dias=0)
     ids["alfa"] = a.id
@@ -117,7 +117,7 @@ def test_whatsapp_desabilitado_com_explicacao_e_abrir_nao_altera_funil(servidor,
     with contexto.expect_page() as nova:
         drawer.get_by_role("button", name="Abrir WhatsApp").click()
     nova.value.wait_for_url(re.compile(r"^https://wa\.me/"), timeout=10_000)   # abre em about:blank e navega após buscar o link
-    assert nova.value.url.startswith("https://wa.me/551199918")  # 9º dígito acrescentado
+    assert nova.value.url.startswith("https://wa.me/5511998765432")  # 9º dígito acrescentado
     assert "text=Ol%C3%A1" in nova.value.url
     assert (_n(db, FunilStatus), _n(db, ContatoEnviado)) == antes   # nada foi registrado
 

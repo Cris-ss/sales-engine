@@ -7,3 +7,20 @@ web/node_modules/
 web/dist/
 logs/
 *.log
+desktop/.venv/
+desktop/build/
+desktop/dist/
+desktop/icone.ico
+test-results/
+
+# Configuração do negócio: copie dos arquivos *.example.py
+etapa7_whatsapp/politica.py
+etapa7_whatsapp/roteiro.py
+
+# Dados e páginas gerados em uso
+*.csv
+*.dump
+backups/
+portfolio/
+previas-exemplo/
+PAUSA

@@ -1,4 +1,7 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { Copy, ExternalLink, X } from "lucide-react";
 import { useEffect } from "react";
+import { SPRING_SMOOTH } from "../../components/motion";
 import { useLead } from "../../api/hooks";
 import { ChannelBadges, EmailStatusBadge, ScoreBadge, StageBadge } from "../../components/badges";
 import { Carregando, ErroBox, useToast } from "../../components/states";
@@ -30,19 +33,41 @@ export function LeadDetailDrawer() {
     return () => window.removeEventListener("keydown", fechar);
   }, [leadAberto, setLocal]);
 
-  if (leadAberto === null) return null;
-
   const cp = async (texto: string, o: string) => {
     const ok = await copiar(texto);
     toast(ok ? "ok" : "aviso", ok ? `${o} copiado.` : `Não foi possível copiar ${o}.`);
   };
 
   return (
-    <aside className="drawer" role="complementary" aria-label="Detalhes do lead">
-      <div className="drawer-topo">
-        <h2>{l ? titulo(l.nome) : "Lead"}{l?.fonte === "manual_operador" && <span className="tag-origem" title="Cadastrado manualmente pelo operador"> manual</span>}</h2>
-        <button className="btn" onClick={() => setLocal("lead", null)} aria-label="Fechar detalhes">Fechar ✕</button>
-      </div>
+    <AnimatePresence>
+      {leadAberto !== null && (
+        <>
+          <motion.div
+            key="drawer-backdrop"
+            className="drawer-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={() => setLocal("lead", null)}
+            aria-hidden="true"
+          />
+          <motion.aside
+            key="drawer-panel"
+            className="drawer"
+            role="complementary"
+            aria-label="Detalhes do lead"
+            initial={{ x: "100%" }}
+            animate={{ x: 0 }}
+            exit={{ x: "100%" }}
+            transition={SPRING_SMOOTH}
+          >
+            <div className="drawer-topo">
+              <h2>{l ? titulo(l.nome) : "Lead"}{l?.fonte === "manual_operador" && <span className="tag-origem" title="Cadastrado manualmente pelo operador"> manual</span>}</h2>
+              <button className="btn btn-pequeno" onClick={() => setLocal("lead", null)} aria-label="Fechar detalhes">
+                Fechar <X size={13} aria-hidden="true" />
+              </button>
+            </div>
 
       {isLoading && <Carregando />}
       {error && <ErroBox erro={error} onTentar={() => refetch()} />}
@@ -64,9 +89,9 @@ export function LeadDetailDrawer() {
           )}
 
           <div className="acoes-rapidas">
-            {l.site_url && <a className="btn" href={l.site_url} target="_blank" rel="noopener noreferrer">Abrir site ↗</a>}
-            {l.email_confirmado && l.email_final && <button className="btn" onClick={() => cp(l.email_final!, "Email")}>Copiar email</button>}
-            {(l.telefone1 || l.telefone2) && <button className="btn" onClick={() => cp(formatarTelefone(l.telefone1 || l.telefone2), "Telefone")}>Copiar telefone</button>}
+            {l.site_url && <a className="btn" href={l.site_url} target="_blank" rel="noopener noreferrer">Abrir site <ExternalLink size={12} aria-hidden="true" /></a>}
+            {l.email_confirmado && l.email_final && <button className="btn" onClick={() => cp(l.email_final!, "Email")}><Copy size={12} aria-hidden="true" /> Copiar email</button>}
+            {(l.telefone1 || l.telefone2) && <button className="btn" onClick={() => cp(formatarTelefone(l.telefone1 || l.telefone2), "Telefone")}><Copy size={12} aria-hidden="true" /> Copiar telefone</button>}
           </div>
 
           <h3>WhatsApp (manual)</h3>
@@ -131,6 +156,9 @@ export function LeadDetailDrawer() {
           </ul>
         </div>
       )}
-    </aside>
+          </motion.aside>
+        </>
+      )}
+    </AnimatePresence>
   );
 }

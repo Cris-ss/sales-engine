@@ -1,14 +1,16 @@
 # Configuração dos nichos de prospecção.
 #
-# Cada nicho é usado em três pontos do pipeline:
-#   1. `cnae` -> filtro de busca na etapa1_busca (Receita Federal via Apify)
-#   2. `contexto_dores` / `argumentos_venda` / `tom_abordagem` -> insumo para
-#      a etapa3_scoring (fit da IA) e etapa4_email (geração de mensagem)
+# Campos de cada nicho:
+#   - `csv`: nomes de nicho que aparecem na coluna "Nicho" do CSV de leads
+#     e devem cair neste nicho (importacao/leads_csv.py). Nome sem dono = importação recusada.
+#   - `contexto_dores` / `argumentos_venda` / `tom_abordagem` -> contexto do nicho.
+#   - `cnae`: opcional; só registro histórico da antiga busca na Receita.
 
 nichos:
   contabilidade:
     nome: "Escritórios de Contabilidade"
     cnae: "6920601"  # Atividades de contabilidade
+    csv: ["Contabilidade", "Contador", "Contadora", "Escritório de contabilidade"]
 
     contexto_dores: |
       Escritórios de contabilidade pequenos e médios (1 a 15 colaboradores)
@@ -51,6 +53,7 @@ nichos:
   imobiliarias:
     nome: "Imobiliárias e Corretoras"
     cnae: "6821801"  # Corretagem na compra e venda e avaliação de imóveis
+    csv: ["Imobiliária", "Corretor de imóveis", "Corretora de imóveis"]
 
     contexto_dores: |
       Imobiliárias pequenas e médias e corretores autônomos organizados em
@@ -95,6 +98,7 @@ nichos:
   advocacia:
     nome: "Advocacia e Consultoria Jurídica"
     cnae: "6911701"  # Serviços advocatícios
+    csv: ["Escritório de advocacia", "Advogado", "Advogada"]
     contexto_dores: &profissionais_dores |
       Pequenos escritórios de serviços profissionais dependem de indicação,
       têm atendimento e follow-up dispersos e pouca previsibilidade na captação.
@@ -146,6 +150,7 @@ nichos:
   odontologia:
     nome: "Dentistas e Clínicas Odontológicas"
     cnae: "8630504"  # Atividade odontológica
+    csv: ["Clínica odontológica", "Dentista"]
     contexto_dores: *atendimento_dores
     argumentos_venda: *atendimento_argumentos
     tom_abordagem: *profissionais_tom

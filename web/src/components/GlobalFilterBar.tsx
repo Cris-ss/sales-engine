@@ -1,7 +1,10 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { RotateCcw, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNichos, useOpcoes } from "../api/hooks";
 import { CHAVES_FILTRO, temFiltroAtivo, useFiltros, type Filtros } from "../lib/filtros";
 import { titulo } from "../lib/format";
+import { SPRING_SNAPPY } from "./motion";
 
 function useDebounced<T>(valor: T, ms: number): T {
   const [v, setV] = useState(valor);
@@ -40,13 +43,16 @@ function SearchInput() {
   return (
     <label className="campo campo-busca">
       <span>Buscar</span>
-      <input
-        type="search"
-        placeholder="Nome, CNPJ ou telefone"
-        value={texto}
-        onChange={(e) => setTexto(e.target.value)}
-        aria-label="Buscar por nome, CNPJ ou telefone"
-      />
+      <span className="input-ico-wrap">
+        <Search size={13} className="input-ico" aria-hidden="true" />
+        <input
+          type="search"
+          placeholder="Nome, CNPJ ou telefone"
+          value={texto}
+          onChange={(e) => setTexto(e.target.value)}
+          aria-label="Buscar por nome, CNPJ ou telefone"
+        />
+      </span>
     </label>
   );
 }
@@ -127,7 +133,8 @@ export function GlobalFilterBar({ extras = false }: Props) {
         </>
       )}
 
-      <button className="btn" onClick={limparFiltros} disabled={!temFiltroAtivo(filtros)}>
+      <button className="btn btn-limpar" onClick={limparFiltros} disabled={!temFiltroAtivo(filtros)}>
+        <RotateCcw size={12} aria-hidden="true" />
         Limpar filtros
       </button>
     </section>
@@ -161,12 +168,24 @@ export function ActiveFilterChips({ ocultar = [] as string[] }: { ocultar?: stri
   if (!ativos.length) return null;
   return (
     <ul className="chips" aria-label="Filtros ativos">
-      {ativos.map((k) => (
-        <li key={k} className="chip">
-          {rotulo(k, filtros[k]!)}
-          <button aria-label={`Remover filtro ${rotulo(k, filtros[k]!)}`} onClick={() => setFiltros({ [k]: "" })}>×</button>
-        </li>
-      ))}
+      <AnimatePresence initial={false}>
+        {ativos.map((k) => (
+          <motion.li
+            key={k}
+            layout
+            initial={{ opacity: 0, scale: 0.9 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.85 }}
+            transition={SPRING_SNAPPY}
+            className="chip"
+          >
+            <span>{rotulo(k, filtros[k]!)}</span>
+            <button aria-label={`Remover filtro ${rotulo(k, filtros[k]!)}`} onClick={() => setFiltros({ [k]: "" })}>
+              <X size={11} aria-hidden="true" />
+            </button>
+          </motion.li>
+        ))}
+      </AnimatePresence>
     </ul>
   );
 }

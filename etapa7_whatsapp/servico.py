@@ -23,8 +23,15 @@ from api.persistence.whatsapp_models import (
 )
 from db.models import Empresa, Nicho
 from api.persistence.whatsapp_models import PropostaComercial
+from etapa7_whatsapp.baloes import dividir_em_baloes
+from etapa7_whatsapp.decisao import resposta_automatica, so_reconhecimento
 from etapa7_whatsapp.guards import agora_utc, autorizacao_ativa, suprimido
-from etapa7_whatsapp.politica import formatar_reais, modo_envio, politica_ativa
+from etapa7_whatsapp.politica import condicoes_do_site, formatar_reais, modo_envio, politica_ativa
+
+
+def escrita_pela_pessoa():
+    """Condição SQL: mensagem que não é resposta automática do WhatsApp Business."""
+    return func.coalesce(WhatsappMensagem.meta["automatica"].as_boolean(), False).is_(False)
 
 
 class ServicoErro(Exception):
@@ -50,6 +57,74 @@ def obter_conta(session: Session) -> WhatsappConta:
     return conta
 
 
+# O que cada número pode sobrescrever da política (o resto vale igual para todos).
+LIMITES_POR_NUMERO = ("novos_contatos_dia", "intervalo_primeiros_contatos_seg", "intervalo_primeiros_contatos_max_seg")
+
+
+def contas(session: Session) -> list[WhatsappConta]:
+    """Todos os números, o principal (o mais antigo) primeiro."""
+    obter_conta(session)
+    return session.execute(select(WhatsappConta).order_by(WhatsappConta.id)).scalars().all()
+
+
+def limites_efetivos(limites_politica: dict, conta: WhatsappConta | None) -> dict:
+    """Limites da política com o que este número sobrescreve (ex.: chip novo com 3 abordagens por dia)."""
+    proprios = {k: v for k, v in ((conta.limites or {}) if conta is not None else {}).items() if k in LIMITES_POR_NUMERO and v}
+    return {**limites_politica, **proprios}
+
+
+def criar_numero(session: Session, apelido: str) -> WhatsappConta:
+    """Cadastra mais um número. Ele só conecta quando você pedir (QR na aba Conexão) e já começa pausado ou ativo
+    conforme a automação dos outros números."""
+    apelido = (apelido or "").strip()
+    if not 1 <= len(apelido) <= 60:
+        raise ServicoErro("apelido_invalido", "Dê um apelido de 1 a 60 caracteres ao número (ex.: Chip 2).")
+    principal = obter_conta(session)
+    conta = WhatsappConta(apelido=apelido, estado="desconectado", automacao_habilitada=principal.automacao_habilitada,
+                          motivo_pausa=principal.motivo_pausa, timezone=principal.timezone, usar_para_abordagem=True)
+    session.add(conta)
+    session.flush()
+    auditar(session, conta.id, "operador", "numero_criado", "conta", conta.id, {"apelido": apelido})
+    return conta
+
+
+def atualizar_numero(session: Session, conta_id: int, apelido: str | None = None, usar_para_abordagem: bool | None = None,
+                     novos_contatos_dia: int | None = None, limpar_limite: bool = False) -> WhatsappConta:
+    conta = session.get(WhatsappConta, conta_id)
+    if conta is None:
+        raise ServicoErro("numero_nao_encontrado", "Número inexistente.", 404)
+    if apelido is not None:
+        apelido = apelido.strip()
+        if not 1 <= len(apelido) <= 60:
+            raise ServicoErro("apelido_invalido", "Dê um apelido de 1 a 60 caracteres ao número.")
+        conta.apelido = apelido
+    if usar_para_abordagem is not None:
+        conta.usar_para_abordagem = usar_para_abordagem
+    if limpar_limite or novos_contatos_dia is not None:
+        limites = dict(conta.limites or {})
+        if limpar_limite:
+            limites.pop("novos_contatos_dia", None)
+        else:
+            if not 1 <= novos_contatos_dia <= 50:
+                raise ServicoErro("limite_invalido", "Limite por dia entre 1 e 50.")
+            limites["novos_contatos_dia"] = novos_contatos_dia
+        conta.limites = limites
+    auditar(session, conta.id, "operador", "numero_atualizado", "conta", conta.id,
+            {"apelido": conta.apelido, "usar_para_abordagem": conta.usar_para_abordagem, "limites": conta.limites})
+    session.flush()
+    return conta
+
+
+def conta_para_contato(session: Session, contato_id: int, preferida: WhatsappConta | None = None) -> WhatsappConta:
+    """Um lead conversa sempre com o MESMO número: se já existe conversa com ele em algum número, é esse."""
+    existente = session.execute(
+        select(WhatsappConversa.conta_id).where(WhatsappConversa.contato_id == contato_id).order_by(WhatsappConversa.id).limit(1)
+    ).scalar_one_or_none()
+    if existente is not None:
+        return session.get(WhatsappConta, existente)
+    return preferida or obter_conta(session)
+
+
 def normalizar_telefone_e164(texto: str | None) -> str | None:
     """Só normaliza formato (DDI 55). NÃO acrescenta nono dígito: identidade de destinatário
     automatizado vem do que o operador escolheu e do mapeamento que o WhatsApp devolve (onWhatsApp)."""
@@ -70,11 +145,18 @@ def _contato_por_telefone(session: Session, e164: str) -> WhatsappContato:
     return contato
 
 
+def _cancelar_saidas(session: Session, filtros: list, motivo: str) -> None:
+    """Cancela itens da outbox e marca as mensagens deles como 'cancelado' (senão a tela as mostra como se fossem sair)."""
+    ids = session.execute(update(WhatsappOutbox).where(*filtros).values(status="cancelado", erro=motivo).returning(WhatsappOutbox.id)).scalars().all()
+    if ids:
+        session.execute(update(WhatsappMensagem).where(WhatsappMensagem.outbox_id.in_(ids)).values(estado_transporte="cancelado"))
+
+
 def _cancelar_pendentes(session: Session, conta_id: int, conversa_id: int, motivo: str, so_ia: bool = False) -> None:
     filtros = [WhatsappOutbox.conversa_id == conversa_id, WhatsappOutbox.status == "aguardando_envio"]
     if so_ia:
         filtros.append(WhatsappOutbox.autoria == "ia")
-    session.execute(update(WhatsappOutbox).where(*filtros).values(status="cancelado", erro=motivo))
+    _cancelar_saidas(session, filtros, motivo)
     session.execute(
         update(WhatsappJob).where(
             WhatsappJob.conversa_id == conversa_id, WhatsappJob.status.in_(("pendente", "em_execucao"))
@@ -82,8 +164,10 @@ def _cancelar_pendentes(session: Session, conta_id: int, conversa_id: int, motiv
     )
 
 
-def autorizar_lead(session: Session, empresa_id: int, telefone: str, usuario: str, agora: datetime | None = None):
-    """Autoriza UM número e cria (de forma idempotente) a conversa e o job de primeiro contato."""
+def autorizar_lead(session: Session, empresa_id: int, telefone: str, usuario: str, agora: datetime | None = None,
+                   conta: WhatsappConta | None = None):
+    """Autoriza UM número e cria (de forma idempotente) a conversa e o job de primeiro contato. `conta`: por qual dos
+    seus números abordar (padrão: o principal); se o lead já conversa com algum número, continua nele."""
     agora = agora or agora_utc()
     empresa = session.get(Empresa, empresa_id)
     if empresa is None:
@@ -93,8 +177,8 @@ def autorizar_lead(session: Session, empresa_id: int, telefone: str, usuario: st
     if escolhido is None or escolhido not in candidatos:
         raise ServicoErro("telefone_invalido", "O número precisa ser um dos telefones cadastrados desta empresa.")
 
-    conta = obter_conta(session)
     contato = _contato_por_telefone(session, escolhido)
+    conta = conta_para_contato(session, contato.id, conta)
     if suprimido(session, conta.id, contato.id):
         raise ServicoErro("contato_suprimido", "Este número pediu para não ser contatado (supressão ativa).", 409)
 
@@ -194,6 +278,32 @@ def criar_e_autorizar(session: Session, telefone: str, nome: str, nicho_id: int,
     return empresa, aut, conversa, criada, autorizacao_criada
 
 
+def atender_entrada(session: Session, conversa_id: int, nome: str, nicho_id: int, usuario: str, agora: datetime | None = None):
+    """Quem te chamou por conta própria (conversa fora do escopo): você aprova o contato e a IA assume, RESPONDENDO ao que a
+    pessoa já escreveu — sem abordagem fria. Nada vai para a IA antes deste clique (mensagens pessoais nunca saem daqui)."""
+    agora = agora or agora_utc()
+    conversa = session.get(WhatsappConversa, conversa_id, with_for_update=True)
+    if conversa is None:
+        raise ServicoErro("conversa_nao_encontrada", "Conversa inexistente.", 404)
+    if conversa.controle != "fora_escopo":
+        raise ServicoErro("conversa_ja_atendida", "Só conversas fora do escopo podem ser atendidas por aqui.", 409)
+    contato = session.get(WhatsappContato, conversa.contato_id)
+    if contato is None or not contato.telefone_e164:
+        raise ServicoErro("telefone_desconhecido", "O WhatsApp ainda não informou o telefone deste contato; não dá para autorizar.", 409)
+    empresa, aut, conversa, _, criada = criar_e_autorizar(session, contato.telefone_e164, nome, nicho_id, usuario, agora)
+    if not criada:
+        raise ServicoErro("ja_autorizado", "Este número já estava autorizado.", 409)
+    # Não é abordagem: o job de "primeiro contato" criado pela autorização vira resposta ao que o cliente já mandou.
+    session.execute(
+        update(WhatsappJob).where(WhatsappJob.chave_idempotencia == f"primeiro:{aut.id}", WhatsappJob.status == "pendente")
+        .values(tipo="processar_entrada", proxima_execucao_em=agora)
+    )
+    conversa.estado_comercial = {**(conversa.estado_comercial or {}), "origem": "entrada"}
+    auditar(session, aut.conta_id, "operador", "atender_entrada", "conversa", conversa.id, {"empresa_id": empresa.id, "usuario": usuario})
+    session.flush()
+    return conversa
+
+
 def definir_telefone_manual(session: Session, empresa_id: int, telefone: str, usuario: str):
     """Preenche um telefone VAZIO de uma empresa existente, registrando que veio de edição manual do operador.
 
@@ -242,19 +352,14 @@ def remover_telefone_manual(session: Session, empresa_id: int, telefone: str, us
     contato = session.execute(select(WhatsappContato).where(WhatsappContato.telefone_e164 == e164)).scalars().first()
     revogada = None
     if contato is not None:
-        conta = obter_conta(session)
         aut = session.execute(
-            select(WhatsappAutorizacao).where(
-                WhatsappAutorizacao.conta_id == conta.id, WhatsappAutorizacao.contato_id == contato.id, WhatsappAutorizacao.status == "ativa"
-            )
+            select(WhatsappAutorizacao).where(WhatsappAutorizacao.contato_id == contato.id, WhatsappAutorizacao.status == "ativa")
+            .order_by(WhatsappAutorizacao.id.desc()).limit(1)
         ).scalar_one_or_none()
         if aut is not None:
             revogada = revogar_autorizacao(session, aut.id, usuario, "telefone_manual_removido")
-        conversa = session.execute(
-            select(WhatsappConversa).where(WhatsappConversa.conta_id == conta.id, WhatsappConversa.contato_id == contato.id)
-        ).scalar_one_or_none()
-        if conversa is not None:
-            obsoletar_sugestoes(session, conversa.id)
+        for conversa in session.execute(select(WhatsappConversa).where(WhatsappConversa.contato_id == contato.id)).scalars():
+            obsoletar_sugestoes(session, conversa.id)  # em qualquer dos seus números
 
     # 2) tira o número do lead e apaga o registro de origem (o histórico das mensagens não é tocado)
     for campo in ("telefone1", "telefone2"):
@@ -311,24 +416,22 @@ def suprimir(session: Session, conta_id: int, contato_id: int, motivo: str, orig
 
 
 def alternar_kill_switch(session: Session, pausar: bool, ator: str, motivo: str | None = None) -> WhatsappConta:
-    conta = session.execute(select(WhatsappConta).order_by(WhatsappConta.id).limit(1).with_for_update()).scalar_one_or_none()
-    if conta is None:
-        conta = obter_conta(session)
-    if pausar:
-        conta.automacao_habilitada = False
-        conta.motivo_pausa = motivo or "pausa_manual"
-        conta.kill_geracao += 1  # invalida tudo que foi gerado até agora
-        session.execute(
-            update(WhatsappOutbox).where(
-                WhatsappOutbox.conta_id == conta.id, WhatsappOutbox.status == "aguardando_envio", WhatsappOutbox.autoria == "ia"
-            ).values(status="cancelado", erro="kill_switch")
-        )
-        auditar(session, conta.id, ator, "kill_switch_pausar", "conta", conta.id, {"motivo": conta.motivo_pausa})
-    else:
-        conta.automacao_habilitada, conta.motivo_pausa = True, None
-        auditar(session, conta.id, ator, "kill_switch_retomar", "conta", conta.id)
+    """Pausa/retoma a automação de TODOS os números de uma vez. Devolve o número principal."""
+    obter_conta(session)
+    todas = session.execute(select(WhatsappConta).order_by(WhatsappConta.id).with_for_update()).scalars().all()
+    for conta in todas:
+        if pausar:
+            conta.automacao_habilitada = False
+            conta.motivo_pausa = motivo or "pausa_manual"
+            conta.kill_geracao += 1  # invalida tudo que foi gerado até agora
+            _cancelar_saidas(session, [WhatsappOutbox.conta_id == conta.id, WhatsappOutbox.status == "aguardando_envio",
+                                       WhatsappOutbox.autoria == "ia"], "kill_switch")
+            auditar(session, conta.id, ator, "kill_switch_pausar", "conta", conta.id, {"motivo": conta.motivo_pausa})
+        else:
+            conta.automacao_habilitada, conta.motivo_pausa = True, None
+            auditar(session, conta.id, ator, "kill_switch_retomar", "conta", conta.id)
     session.flush()
-    return conta
+    return todas[0]
 
 
 def _nova_saida(session: Session, conta: WhatsappConta, conversa: WhatsappConversa, aut: WhatsappAutorizacao, texto: str,
@@ -351,6 +454,19 @@ def _nova_saida(session: Session, conta: WhatsappConta, conversa: WhatsappConver
     session.flush()
     msg.outbox_id = out.id
     return out
+
+
+def novas_saidas_em_baloes(session: Session, conta: WhatsappConta, conversa: WhatsappConversa, aut: WhatsappAutorizacao, texto: str,
+                           autoria: str, primeiro_contato: bool, transicao: bool = False) -> list[WhatsappOutbox]:
+    """Uma saída por balão (mensagem + outbox), mesmo `grupo`, `parte` 1..N. Só o 1º balão conta como primeiro contato."""
+    baloes = dividir_em_baloes(texto)
+    outs = [_nova_saida(session, conta, conversa, aut, b, autoria, primeiro_contato=primeiro_contato and k == 0, transicao=transicao)
+            for k, b in enumerate(baloes)]
+    if len(outs) > 1:
+        for k, out in enumerate(outs, start=1):
+            out.grupo, out.parte = outs[0].id, k
+        session.flush()
+    return outs
 
 
 # ---------------------------------------------------------------- modo copiloto (a IA sugere, o operador envia fora do sistema)
@@ -376,16 +492,27 @@ def obsoletar_sugestoes(session: Session, conversa_id: int) -> int:
 
 def nova_sugestao(session: Session, conversa: WhatsappConversa, texto: str, *, acao: str, primeiro_contato: bool = False,
                   transicao: bool = False, pergunta: bool = False, proposta_id: int | None = None) -> WhatsappMensagem:
-    """Grava a resposta da IA como SUGESTÃO (nada é enfileirado nem enviado)."""
+    """Grava a resposta da IA como SUGESTÃO (nada é enfileirado nem enviado): uma sugestão por balão, cada uma confirmada
+    à parte. Os efeitos (pergunta de descoberta, proposta enviada) ficam no ÚLTIMO balão; devolve o último."""
     obsoletar_sugestoes(session, conversa.id)
-    msg = WhatsappMensagem(
-        conta_id=conversa.conta_id, conversa_id=conversa.id, contato_id=conversa.contato_id, direcao="saida", autoria="ia", tipo="texto",
-        texto=texto, estado_transporte="sugerida", origem="sugestao",
-        meta={"sugestao": {"primeiro_contato": primeiro_contato, "transicao": transicao, "pergunta": pergunta, "acao": acao, "proposta_id": proposta_id}},
-    )
-    session.add(msg)
-    session.flush()
-    return msg
+    baloes = dividir_em_baloes(texto)
+    msgs: list[WhatsappMensagem] = []
+    for k, balao in enumerate(baloes, start=1):
+        ultimo = k == len(baloes)
+        msg = WhatsappMensagem(
+            conta_id=conversa.conta_id, conversa_id=conversa.id, contato_id=conversa.contato_id, direcao="saida", autoria="ia", tipo="texto",
+            texto=balao, estado_transporte="sugerida", origem="sugestao",
+            meta={"sugestao": {"primeiro_contato": primeiro_contato and k == 1, "transicao": transicao, "pergunta": pergunta and ultimo, "acao": acao,
+                               "proposta_id": proposta_id if ultimo else None}},
+        )
+        session.add(msg)
+        session.flush()
+        msgs.append(msg)
+    if len(msgs) > 1:
+        for k, msg in enumerate(msgs, start=1):
+            msg.meta = {**msg.meta, "balao": {"grupo": msgs[0].id, "parte": k, "total": len(msgs)}}
+        session.flush()
+    return msgs[-1]
 
 
 def confirmar_sugestao(session: Session, mensagem_id: int, usuario: str, texto: str | None = None,
@@ -511,13 +638,21 @@ def estado_do_trabalho(session: Session, conversa: WhatsappConversa) -> dict:
             WhatsappMensagem.conversa_id == conversa.id, WhatsappMensagem.direcao == "saida", WhatsappMensagem.estado_transporte.in_(_ENVIADAS)
         )
     ).scalar_one()
+    # Resposta automática do WhatsApp Business ("agradecemos sua mensagem...") não é o cliente esperando resposta: a IA
+    # de propósito não responde a ela. Sem este filtro a conversa aparecia como "parada" sem estar. O mesmo vale para o
+    # "ok"/"tá bom" que a IA decidiu não responder (marcado pelo worker em meta.sem_resposta).
     sem_resposta = session.execute(
         select(WhatsappMensagem.id).where(
             WhatsappMensagem.conversa_id == conversa.id, WhatsappMensagem.direcao == "entrada", WhatsappMensagem.origem != "historico",
-            WhatsappMensagem.id > (ultima_saida or 0),
+            escrita_pela_pessoa(), WhatsappMensagem.meta["sem_resposta"].astext.is_(None), WhatsappMensagem.id > (ultima_saida or 0),
         ).limit(1)
     ).first() is not None
-    return {"pendente": pendente_job or pendente_saida, "sugestao": sugestao, "enviou_algo": ultima_saida is not None, "cliente_sem_resposta": sem_resposta}
+    # O gateway não achou WhatsApp neste telefone: a abordagem falhou e tentar de novo falharia igual.
+    sem_whatsapp = ultima_saida is None and session.execute(
+        select(WhatsappOutbox.id).where(WhatsappOutbox.conversa_id == conversa.id, WhatsappOutbox.erro == "numero_sem_whatsapp").limit(1)
+    ).first() is not None
+    return {"pendente": pendente_job or pendente_saida, "sugestao": sugestao, "enviou_algo": ultima_saida is not None, "cliente_sem_resposta": sem_resposta,
+            "sem_whatsapp": sem_whatsapp}
 
 
 def garantir_trabalho_pendente(session: Session, conversa: WhatsappConversa, agora: datetime | None = None) -> str | None:
@@ -537,6 +672,8 @@ def garantir_trabalho_pendente(session: Session, conversa: WhatsappConversa, ago
     if estado["cliente_sem_resposta"]:
         tipo, rotulo = "processar_entrada", "resposta"
     elif not estado["enviou_algo"]:
+        if estado["sem_whatsapp"]:
+            return None  # o telefone não tem WhatsApp: recriar a abordagem só falharia de novo
         tipo, rotulo = "primeiro_contato", "primeiro_contato"
     else:
         return None
@@ -548,6 +685,63 @@ def garantir_trabalho_pendente(session: Session, conversa: WhatsappConversa, ago
     )
     auditar(session, conversa.conta_id, "sistema", f"tarefa_recriada_{rotulo}", "conversa", conversa.id)
     return rotulo
+
+
+def repor_cancelados_por_politica(session: Session, agora: datetime | None = None) -> int:
+    """Publicar uma política nova cancela as saídas da IA que estavam na fila (o texto foi gerado com a política antiga).
+    Antes nada as recolocava: uma abordagem agendada sumia em silêncio e a conversa ficava "parada". Aqui, a conversa
+    automatizada cuja ÚLTIMA saída foi cancelada por isso, e que ficou sem tarefa, ganha a tarefa de volta (como no
+    "Retomar IA"); a nova mensagem é gerada já com a política nova. Devolve quantas foram repostas."""
+    from sqlalchemy.orm import aliased
+    o2 = aliased(WhatsappOutbox)
+    ultima = select(func.max(o2.id)).where(o2.conversa_id == WhatsappConversa.id).correlate(WhatsappConversa).scalar_subquery()
+    candidatas = session.execute(
+        select(WhatsappConversa).where(
+            WhatsappConversa.controle == "automatizada",
+            select(WhatsappOutbox.id).where(WhatsappOutbox.id == ultima, WhatsappOutbox.status == "cancelado",
+                                            WhatsappOutbox.erro == "politica_mudou").exists(),
+            ~select(WhatsappJob.id).where(WhatsappJob.conversa_id == WhatsappConversa.id,
+                                          WhatsappJob.status.in_(("pendente", "em_execucao"))).exists(),
+        ).limit(50)
+    ).scalars().all()
+    repostas = 0
+    for conversa in candidatas:
+        if garantir_trabalho_pendente(session, conversa, agora):
+            auditar(session, conversa.conta_id, "sistema", "reposta_apos_mudanca_de_politica", "conversa", conversa.id)
+            repostas += 1
+    session.flush()
+    return repostas
+
+
+def repor_falhas_de_envio(session: Session, agora: datetime | None = None) -> int:
+    """Primeiro contato que o WhatsApp recusou na hora (recibo "error", sem `erro` gravado) e nada nunca chegou ao cliente:
+    ganha UMA nova tentativa quando o número dele está conectado e com automação. Ex.:
+    a abordagem saiu no instante em que a sessão caiu, falhou e a conversa ficou "parada" sem tarefa.
+    "numero_sem_whatsapp" não entra (falharia de novo). Devolve quantas foram repostas."""
+    from sqlalchemy.orm import aliased
+    o2 = aliased(WhatsappOutbox)
+    ultima = select(func.max(o2.id)).where(o2.conversa_id == WhatsappConversa.id).correlate(WhatsappConversa).scalar_subquery()
+    candidatas = session.execute(
+        select(WhatsappConversa).join(WhatsappConta, WhatsappConta.id == WhatsappConversa.conta_id).where(
+            WhatsappConversa.controle == "automatizada", WhatsappConta.estado == "conectado", WhatsappConta.automacao_habilitada.is_(True),
+            select(WhatsappOutbox.id).where(WhatsappOutbox.id == ultima, WhatsappOutbox.status == "falhou",
+                                            WhatsappOutbox.erro.is_(None)).exists(),
+            ~select(WhatsappJob.id).where(WhatsappJob.conversa_id == WhatsappConversa.id,
+                                          WhatsappJob.status.in_(("pendente", "em_execucao"))).exists(),
+        ).limit(50)
+    ).scalars().all()
+    repostas = 0
+    for conversa in candidatas:
+        estado = dict(conversa.estado_comercial or {})
+        if int(estado.get("repostas_apos_falha", 0)) >= 1:
+            continue  # uma tentativa só: falhou de novo, fica para você ver
+        if garantir_trabalho_pendente(session, conversa, agora):
+            estado["repostas_apos_falha"] = int(estado.get("repostas_apos_falha", 0)) + 1
+            conversa.estado_comercial = estado
+            auditar(session, conversa.conta_id, "sistema", "reposta_apos_falha_de_envio", "conversa", conversa.id)
+            repostas += 1
+    session.flush()
+    return repostas
 
 
 def mudar_controle(session: Session, conversa_id: int, novo: str, usuario: str) -> WhatsappConversa:
@@ -603,6 +797,104 @@ def texto_notificacao_aceite(session: Session, conversa: WhatsappConversa, propo
     return chr(10).join(linhas)
 
 
+_MOTIVOS_ESCALADA = {
+    "pedido_de_atendimento_humano": "o cliente pediu para falar com uma pessoa",
+    "midia_nao_suportada": "o cliente mandou imagem, documento ou áudio que a IA não lê (pode ser comprovante)",
+    "escalada_pelo_modelo": "a IA achou melhor passar para você",
+    "possivel_comprovante": "o cliente mandou um arquivo depois do aceite: POSSÍVEL COMPROVANTE de pagamento. Confira no seu banco (nada foi marcado como pago)",
+}
+
+
+def motivo_legivel(motivo: str | None) -> str:
+    m = motivo or ""
+    if m in _MOTIVOS_ESCALADA:
+        return _MOTIVOS_ESCALADA[m]
+    if m.startswith("falha_repetida_de_geracao"):
+        return "a IA não conseguiu gerar uma resposta válida"
+    if m.startswith("desconto_acima_do_limite"):
+        return "o cliente pediu desconto acima do limite da política"
+    if m.startswith("fora_catalogo") or m.startswith("demanda"):
+        return "o cliente pediu algo fora do catálogo"
+    return m.replace("_", " ") or "motivo não informado"
+
+
+def texto_notificacao_escalada(session: Session, conversa: WhatsappConversa, motivo: str | None) -> str:
+    """Template fixo (sem IA): quem, por quê, as últimas mensagens e como devolver à IA."""
+    empresa = session.get(Empresa, conversa.empresa_id) if conversa.empresa_id else None
+    contato = session.get(WhatsappContato, conversa.contato_id)
+    nome = (empresa.nome_fantasia or empresa.razao_social) if empresa else (contato.nome_exibido if contato else None)
+    ultimas = session.execute(
+        select(WhatsappMensagem).where(
+            WhatsappMensagem.conversa_id == conversa.id, WhatsappMensagem.texto.is_not(None),
+            WhatsappMensagem.estado_transporte.not_in(("sugerida", "descartada", "obsoleta", "cancelado", "falhou", "aguardando_envio")),
+        ).order_by(WhatsappMensagem.id.desc()).limit(4)
+    ).scalars().all()[::-1]
+    linhas = [f"Precisa de você: {nome or 'contato sem cadastro'}", f"Motivo: {motivo_legivel(motivo)}"]
+    if contato and contato.telefone_e164:
+        linhas.append(f"Telefone: {contato.telefone_e164}")
+    if ultimas:
+        linhas.append("Últimas mensagens:")
+        for m in ultimas:
+            quem = "Cliente" if m.direcao == "entrada" else "Nós"
+            texto = " ".join((m.texto or "").split())
+            linhas.append(f"- {quem}: {texto[:160]}{'…' if len(texto) > 160 else ''}")
+    linhas.append("A IA pausou nesta conversa. Responda pelo celular; para devolver à IA, mande #bot no chat.")
+    linhas.append(f"(conversa {conversa.id}, aba WhatsApp)")
+    return chr(10).join(linhas)
+
+
+def notificar_escalada(session: Session, conta: WhatsappConta, conversa: WhatsappConversa, motivo: str | None) -> None:
+    """Enfileira o aviso de escalada ao operador. Mesmas garantias do aviso de aceite: nunca propaga erro."""
+    if modo_de_envio(session) != "automatico":
+        return  # copiloto: a escalada aparece na tela
+    try:
+        with session.begin_nested():
+            session.add(WhatsappNotificacaoOperador(  # sai do número principal (é o seu), qualquer que seja o da conversa
+                conta_id=obter_conta(session).id, tipo="escalada", conversa_id=conversa.id,
+                texto=texto_notificacao_escalada(session, conversa, motivo),
+            ))
+    except Exception as exc:  # noqa: BLE001
+        auditar(session, conta.id, "worker", "falha_ao_enfileirar_notificacao_de_escalada", "conversa", conversa.id,
+                {"erro": f"{type(exc).__name__}: {str(exc)[:200]}"})
+
+
+MSG_PAGAMENTO_NA_ENTREGA = ("Não precisa pagar nada agora: o pagamento é só no final, quando o site estiver pronto. "
+                            "Aí te passo a chave Pix por aqui.")
+
+
+def baloes_pix(config: dict, proposta) -> list[str]:
+    """Mensagem de pagamento depois do aceite: template FIXO com a chave da política (a IA nunca escreve chave Pix).
+    Política sem `pix.chave` = nada é enviado. A chave vai sozinha num balão, para copiar fácil."""
+    if proposta.pacote == "site" and condicoes_do_site(config)["so_na_entrega"]:
+        return [MSG_PAGAMENTO_NA_ENTREGA]  # nada de Pix agora: o cliente só paga quando o site estiver pronto
+    pix = config.get("pix") or {}
+    chave = (pix.get("chave") or "").strip()
+    if not chave:
+        return []
+    titular = (pix.get("titular") or "").strip()
+    tipo = (pix.get("tipo") or "").strip()
+    total = proposta.setup_centavos
+    if proposta.pacote == "site":
+        cond = condicoes_do_site(config)
+        if cond["preco_pix_centavos"]:  # o preço no Pix vale para a base do site; adicionais seguem pelo valor cheio
+            adicionais = sum(i["centavos"] for i in (proposta.itens or []))
+            total = adicionais + min(proposta.setup_centavos - adicionais, cond["preco_pix_centavos"])
+        if cond["entrada_pct"]:
+            entrada = (total * cond["entrada_pct"] + 50) // 100
+            valor = (f"No Pix fica {formatar_reais(total)}: pode ser à vista, ou {cond['entrada_pct']}% de entrada "
+                     f"({formatar_reais(entrada)}) e o restante na entrega")
+        else:
+            valor = f"No Pix fica {formatar_reais(total)}"
+    else:
+        valor = f"O valor é {formatar_reais(total)}"
+    valor += (f", no nome de {titular}" if titular else "") + "."
+    return [
+        f"Pra seguir, o pagamento é por Pix. {valor} Vou te mandar a chave{f' ({tipo})' if tipo else ''} na próxima mensagem.",
+        chave,
+        "Assim que fizer, me manda o comprovante por aqui que eu passo pra equipe conferir.",
+    ]
+
+
 def notificar_aceite(session: Session, conta: WhatsappConta, conversa: WhatsappConversa, proposta, aceite_id: int) -> None:
     """Enfileira o aviso ao operador. NUNCA propaga erro: o aceite já está salvo e não pode ser revertido por isto.
     Usa SAVEPOINT; em falha registra a auditoria e segue."""
@@ -612,7 +904,7 @@ def notificar_aceite(session: Session, conta: WhatsappConta, conversa: WhatsappC
         with session.begin_nested():
             session.execute(
                 pg_insert(WhatsappNotificacaoOperador).values(
-                    conta_id=conta.id, tipo="aceite", aceite_id=aceite_id, conversa_id=conversa.id,
+                    conta_id=obter_conta(session).id, tipo="aceite", aceite_id=aceite_id, conversa_id=conversa.id,
                     texto=texto_notificacao_aceite(session, conversa, proposta),
                 ).on_conflict_do_nothing(index_elements=["aceite_id"])
             )
@@ -790,6 +1082,23 @@ def _resolver_contato(session: Session, conta_id: int, jid: str | None, jid_alt:
     return contato
 
 
+def eh_comando_bot(texto: str | None) -> bool:
+    return (texto or "").strip().casefold() == "#bot"
+
+
+# Com o PC desligado, leads responderam "Sim" à abordagem; ao reconectar, o WhatsApp entregou
+# essas respostas como sincronização de histórico e o bot ignorou todas. Resposta de até 24 h, mais nova que a nossa última
+# mensagem, é tratada como mensagem normal; o resto do histórico continua sem disparar nada.
+HISTORICO_RESPONDE_ATE = timedelta(hours=24)
+
+
+def _historico_recente(conversa: WhatsappConversa, ev: WhatsappEventoEntrada, agora: datetime) -> bool:
+    ts = ev.ts_provedor
+    if ts is None or agora - ts > HISTORICO_RESPONDE_ATE:
+        return False
+    return conversa.ultima_enviada_em is None or ts > conversa.ultima_enviada_em
+
+
 def agendar_job_entrada(session: Session, conversa: WhatsappConversa, mensagem_id: int, agora: datetime, limites: dict) -> None:
     """Agrupa mensagens seguidas: espera ~8 s após a última, no máximo 20 s desde a primeira."""
     espera = timedelta(seconds=limites["espera_agrupamento_seg"])
@@ -835,6 +1144,18 @@ def _aplicar_recibo(session: Session, ev: WhatsappEventoEntrada) -> None:
     session.add(WhatsappMensagemEvento(mensagem_id=msg.id, evento=novo, ocorrido_em=ev.ts_provedor or agora_utc(), metadados=ev.dados))
 
 
+def _aplicar_conversa_apagada(session: Session, ev: WhatsappEventoEntrada, agora: datetime) -> None:
+    """Você apagou a conversa no WhatsApp do celular = "Remover da automação": revoga a autorização e cancela o que
+    estava pendente (abordagem, resposta, lembrete). O número não é bloqueado; dá para autorizar de novo depois."""
+    conta = session.get(WhatsappConta, ev.conta_id)
+    contato = _resolver_contato(session, conta.id, ev.jid, ev.jid_alt, None)
+    aut = autorizacao_ativa(session, conta.id, contato.id, agora)
+    if aut is not None:
+        revogar_autorizacao(session, aut.id, "dispositivo", motivo="conversa_apagada_no_celular")
+    auditar(session, conta.id, "operador", "conversa_apagada_no_celular", "contato", contato.id,
+            {"autorizacao_revogada": aut.id if aut else None})
+
+
 def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int = 200) -> int:
     """Interpreta os eventos brutos do gateway. NENHUMA chamada ao DeepSeek acontece aqui; só decide
     escopo e agenda o job. Mensagem de número sem autorização ativa vira `fora_escopo`, sem job e sem resposta."""
@@ -851,9 +1172,19 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
             _aplicar_recibo(session, ev)
             ev.processado = True
             continue
+        if ev.tipo == "chat_apagado":  # tipo tem até 12 caracteres
+            _aplicar_conversa_apagada(session, ev, agora)
+            ev.processado = True
+            continue
         if ev.from_me and ev.provider_msg_id and session.execute(
             select(WhatsappNotificacaoOperador.id).where(WhatsappNotificacaoOperador.provider_msg_id == ev.provider_msg_id)
         ).first():  # eco do aviso interno ao operador: não é conversa com lead
+            ev.processado = True
+            continue
+        if (ev.tipo_msg or "texto") == "texto" and not (ev.texto or "").strip():
+            # "Texto" sem texto não é mensagem de ninguém: é aviso do WhatsApp (ex.: "a duração das mensagens temporárias
+            # foi atualizada"). Antes virava "[texto]" na conversa, a IA respondia a nada e, vindo do seu aparelho,
+            # tirava a conversa da IA como se você tivesse escrito.
             ev.processado = True
             continue
         conta = session.get(WhatsappConta, ev.conta_id)
@@ -866,6 +1197,18 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
             session.add(conversa)
             session.flush()
 
+        if ev.from_me and ev.origem != "historico" and eh_comando_bot(ev.texto):
+            # "#bot" mandado pelo operador no chat: devolve a conversa à IA (o gateway apaga o comando para todos).
+            # Não entra no histórico. Mesmas regras do botão "Retomar IA" (autorização ativa, sem supressão).
+            ev.processado = True
+            if not manual and conversa.controle == "humano":
+                try:
+                    mudar_controle(session, conversa.id, "automatizada", "comando_#bot")
+                except ServicoErro as exc:
+                    auditar(session, conta.id, "operador", "comando_bot_recusado", "conversa", conversa.id, {"motivo": exc.codigo})
+            elif not manual:
+                auditar(session, conta.id, "operador", "comando_bot_recusado", "conversa", conversa.id, {"motivo": f"controle_{conversa.controle}"})
+            continue
         if manual and ev.from_me and ev.origem != "historico" and ev.texto:
             # Modo copiloto: o operador enviou pelo app. Se o texto bate com uma sugestão pendente, reconcilia sozinho.
             alvo = " ".join(ev.texto.split()).casefold()
@@ -878,6 +1221,7 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
                 confirmar_sugestao(session, achada.id, "dispositivo", provider_msg_id=ev.provider_msg_id, agora=ev.ts_provedor or agora)
                 ev.processado = True
                 continue
+        automatica = not ev.from_me and resposta_automatica(ev.texto)
         fila = session.execute(
             pg_insert(WhatsappMensagem).values(
                 conta_id=conta.id, conversa_id=conversa.id, contato_id=contato.id,
@@ -885,6 +1229,7 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
                 tipo=ev.tipo_msg or "texto", texto=ev.texto, provider_msg_id=ev.provider_msg_id, provider_from_me=ev.from_me,
                 provider_jid=ev.jid, ts_provedor=ev.ts_provedor, estado_transporte="entregue",
                 origem="dispositivo_proprio" if ev.from_me and ev.origem != "historico" else ev.origem,
+                meta={"automatica": True} if automatica else None,
             ).on_conflict_do_nothing(index_elements=["conta_id", "provider_msg_id", "provider_from_me"],
                                      index_where=WhatsappMensagem.provider_msg_id.is_not(None)).returning(WhatsappMensagem.id)
         ).scalar_one_or_none()
@@ -902,10 +1247,12 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
                 conversa.versao += 1
                 _cancelar_pendentes(session, conta.id, conversa.id, "intervencao_no_aparelho", so_ia=True)
             continue
+        if automatica:  # saudação/ausência automática do WhatsApp Business: fica no histórico, mas não é a pessoa respondendo
+            continue
         conversa.ultima_recebida_em = ev.ts_provedor or agora
         conversa.versao += 1
-        if ev.origem == "historico":  # sincronização de histórico nunca dispara contato retroativo
-            continue
+        if ev.origem == "historico" and not _historico_recente(conversa, ev, agora):
+            continue  # histórico antigo (ou já respondido) nunca dispara contato retroativo
         obsoletar_sugestoes(session, conversa.id)  # o cliente escreveu: qualquer sugestão pendente ficou desatualizada
         if suprimido(session, conta.id, contato.id):
             continue
@@ -914,7 +1261,29 @@ def ingerir_eventos(session: Session, agora: datetime | None = None, limite: int
             if conversa.controle not in ("encerrada",):
                 conversa.controle = "fora_escopo"
             continue
+        if conversa.controle == "encerrada" and cliente_voltou_atras(conversa, ev.texto):
+            reabrir_conversa(session, conversa, msg_id)
         if conversa.controle == "automatizada":
             agendar_job_entrada(session, conversa, msg_id, agora, limites)
     session.flush()
     return len(eventos)
+
+
+# O cliente recusa, o bot encerra e, segundos depois, o cliente volta atrás. Conversa encerrada PELO BOT (não por você, não por descadastro) reabre
+# quando o cliente escreve algo que não é só "ok" nem outra recusa.
+_OUTRA_RECUSA = re.compile(r"^\W*n[aã]o\W*$|n[aã]o (tenho|temos) interesse|n[aã]o quero|n[aã]o precis|pa?r[ae] de (me )?(mandar|chamar)|"
+                           r"n[aã]o me (mande|chame|procure)", re.I)
+
+
+def cliente_voltou_atras(conversa: WhatsappConversa, texto: str | None) -> bool:
+    if (conversa.estado_comercial or {}).get("encerrada_por") not in ("ia", "follow_up"):
+        return False
+    return bool(texto and texto.strip()) and not so_reconhecimento(texto) and not _OUTRA_RECUSA.search(texto)
+
+
+def reabrir_conversa(session: Session, conversa: WhatsappConversa, mensagem_id: int) -> None:
+    estado = {k: v for k, v in (conversa.estado_comercial or {}).items() if k != "encerrada_por"}
+    estado["reaberturas"] = int(estado.get("reaberturas", 0)) + 1
+    conversa.controle, conversa.estagio, conversa.motivo_escalada = "automatizada", "qualificacao", None
+    conversa.estado_comercial, conversa.versao = estado, conversa.versao + 1
+    auditar(session, conversa.conta_id, "worker", "conversa_reaberta_cliente_voltou", "conversa", conversa.id, {"mensagem_id": mensagem_id})

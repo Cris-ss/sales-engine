@@ -11,7 +11,8 @@ export interface Transport {
   conectado(): boolean;
   /** JID real do número (via onWhatsApp), ou null se o número não tem WhatsApp. */
   resolverJid(telefoneE164: string): Promise<string | null>;
-  enviarTexto(jid: string, texto: string, messageId: string): Promise<void>;
+  /** `efemeroSeg`: o chat está com mensagens temporárias; a mensagem sai com a mesma duração (como o app faria). */
+  enviarTexto(jid: string, texto: string, messageId: string, opcoes?: { efemeroSeg?: number | null }): Promise<void>;
   /** Indicador "digitando..." durante a espera. Melhor esforço: nunca lança erro. */
   digitando?(jid: string, ativo: boolean): Promise<void>;
 }

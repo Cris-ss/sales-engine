@@ -11,7 +11,7 @@ from db.models import CanalContato, ContatoEnviado, Empresa, FunilStatus
 
 def _monta(fab, db):
     # A: vários scores (o mais recente vence), vários contatos, histórico de funil
-    a = fab.empresa("Alfa", tel1="1199180999", email_final="a@alfa.com", tem_pelo_menos_um_canal=True,
+    a = fab.empresa("Alfa", tel1="1198765432", email_final="a@alfa.com", tem_pelo_menos_um_canal=True,
                     formulario_contato_url="http://alfa.com/contato")
     fab.score(a, 45, dias=0)
     fab.score(a, 70, dias=5, dores_identificadas="dor1; dor2")
@@ -23,12 +23,12 @@ def _monta(fab, db):
     # B: nada além da empresa (sem validação, score, contato, funil)
     b = fab.empresa("Beta", validacao=False)
     # C: score sentinela 55, email realmente enviado, SEM histórico de funil
-    c = fab.empresa("Gama", nicho=fab.nicho_i, municipio="RIO DE JANEIRO", uf="RJ", tel1="2132162212",
+    c = fab.empresa("Gama", nicho=fab.nicho_i, municipio="RIO DE JANEIRO", uf="RJ", tel1="2133334444",
                     email_final="c@gama.com", tem_pelo_menos_um_canal=True)
     fab.score(c, 55)
     fab.contato(c, status="enviado", ok=True, dias=3)
     # D: só formulário, celular apto
-    d = fab.empresa("Delta", tel1="8199003422", formulario_contato_url="http://d.com", tem_pelo_menos_um_canal=True)
+    d = fab.empresa("Delta", tel1="8198765432", formulario_contato_url="http://d.com", tem_pelo_menos_um_canal=True)
     fab.score(d, 50)
     fab.contato(d, canal=CanalContato.FORMULARIO_SITE, destino="http://d.com")
     # E: excluída do fluxo (canal não confirmado) mas com email_final guardado
@@ -159,7 +159,7 @@ def test_filtros_score_faixa_uf_busca(client, fab, db):
     assert ids("q=alfa") == [a.id]
     assert ids(f"q={a.cnpj}") == [a.id]
     assert ids(f"q=00.000.000/0000-0{a.id}") == [a.id]  # CNPJ formatado é normalizado para dígitos
-    assert ids("q=1199180999") == [a.id]
+    assert ids("q=1198765432") == [a.id]
     assert ids("q=%25") == []  # curinga do LIKE é escapado, não casa tudo
 
 

@@ -10,7 +10,7 @@ from db.models import CanalContato
 
 def _dados(fab, db):
     # Alfa: contabilidade/PR, 3 emails enviados + vários scores + funil chegando a "venda"
-    a = fab.empresa("Alfa", tel1="1199180999", email_final="a@a.com", tem_pelo_menos_um_canal=True)
+    a = fab.empresa("Alfa", tel1="1198765432", email_final="a@a.com", tem_pelo_menos_um_canal=True)
     for i in range(3):
         fab.contato(a, status="enviado", ok=True, dias=i)
     fab.score(a, 45, dias=0)

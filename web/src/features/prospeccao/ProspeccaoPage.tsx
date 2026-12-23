@@ -17,7 +17,6 @@ export function ProspeccaoPage() {
   const lotes = useLotesProspeccao();
   const criar = useCriarLoteProspeccao();
   const [nichoId, setNichoId] = useState("");
-  const [fonte, setFonte] = useState<"osm" | "apify">("osm");
   const [uf, setUf] = useState("");
   const [cidade, setCidade] = useState("");
   const [termoCidade, setTermoCidade] = useState("");
@@ -42,13 +41,12 @@ export function ProspeccaoPage() {
 
   return <section>
     <h2>Procurar novos leads</h2>
-    <p className="aviso">OpenStreetMap é gratuito; Apify continua disponível; ambos seguem para descoberta de site via DuckDuckGo. Nenhum lead legado é alterado.</p>
-    <form className="filtros" onSubmit={(e) => { e.preventDefault(); criar.mutate({ nicho_id: Number(nichoId), uf, fonte, cidade: fonte !== "apify" ? cidade : undefined, raio_km: fonte === "osm" ? Number(raio) : undefined, limite: Number(limite), confirmar }); }}>
+    <p className="aviso">OpenStreetMap é gratuito e segue para descoberta de site via DuckDuckGo. A fonte principal de leads agora é o CSV de leads. Nenhum lead existente é alterado.</p>
+    <form className="filtros" onSubmit={(e) => { e.preventDefault(); criar.mutate({ nicho_id: Number(nichoId), uf, fonte: "osm", cidade, raio_km: Number(raio), limite: Number(limite), confirmar }); }}>
       <label className="campo"><span>Nicho</span><select required value={nichoId} onChange={(e) => setNichoId(e.target.value)}><option value="">Selecione</option>{(nichos ?? []).map((n) => <option key={n.id} value={n.id}>{n.nome}</option>)}</select></label>
-      <label className="campo"><span>Fonte</span><select value={fonte} onChange={(e) => setFonte(e.target.value as "osm" | "apify")}><option value="osm">OpenStreetMap + DuckDuckGo</option><option value="apify">Apify + DuckDuckGo</option></select></label>
       <label className="campo"><span>UF</span><input required list="ufs-brasil" minLength={2} maxLength={2} value={uf} onChange={(e) => setUf(e.target.value.toUpperCase())} placeholder="Digite a sigla" autoComplete="off" /><datalist id="ufs-brasil">{UFS.map(([sigla, nome]) => <option key={sigla} value={sigla}>{nome}</option>)}</datalist></label>
-      {fonte !== "apify" && <label className="campo"><span>Cidade</span><input required list="cidades-osm" value={cidade} onChange={(e) => mudarCidade(e.target.value)} placeholder="Digite para ver opções" autoComplete="off" />{cidades.isFetching && <small>Buscando cidades…</small>}<datalist id="cidades-osm">{(cidades.data ?? []).map((item) => <option key={`${item.nome}-${item.uf}`} value={item.rotulo} />)}</datalist></label>}
-      {fonte === "osm" && <label className="campo"><span>Raio (km)</span><input required type="number" min="1" max="50" value={raio} onChange={(e) => setRaio(e.target.value)} /></label>}
+      <label className="campo"><span>Cidade</span><input required list="cidades-osm" value={cidade} onChange={(e) => mudarCidade(e.target.value)} placeholder="Digite para ver opções" autoComplete="off" />{cidades.isFetching && <small>Buscando cidades…</small>}<datalist id="cidades-osm">{(cidades.data ?? []).map((item) => <option key={`${item.nome}-${item.uf}`} value={item.rotulo} />)}</datalist></label>
+      <label className="campo"><span>Raio (km)</span><input required type="number" min="1" max="50" value={raio} onChange={(e) => setRaio(e.target.value)} /></label>
       <label className="campo"><span>Limite</span><input required type="number" min="1" max={500} value={limite} onChange={(e) => setLimite(e.target.value)} /></label>
       <label className="auto"><input type="checkbox" checked={confirmar} onChange={(e) => setConfirmar(e.target.checked)} /> Confirmo as consultas deste lote.</label>
       <button className="btn btn-primario" disabled={!confirmar || criar.isPending}>{criar.isPending ? "Iniciando…" : "Buscar leads"}</button>

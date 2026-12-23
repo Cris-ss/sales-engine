@@ -2,228 +2,99 @@
 
 # sales-engine
 
-End-to-end B2B prospecting pipeline: company discovery by segment,
-contact enrichment and verification, AI-driven lead scoring, first
-contact by email with reputation warm-up, and an AI-assisted WhatsApp
-stage (human-in-the-loop copilot or automatic, depending on
-configuration) — all on a single Postgres database, with an API and a
-web interface to track the funnel (list, Kanban, map, metrics, export).
+[![tests](https://github.com/Cris-ss/sales-engine/actions/workflows/testes.yml/badge.svg)](https://github.com/Cris-ss/sales-engine/actions/workflows/testes.yml)
 
-Personal B2B prospecting project, configurable per niche
-(`config/nichos.yaml`). The commercial policy (packages, prices,
-discounts) is defined in `etapa7_whatsapp/politica.py` — see the
-"Commercial policy" section below.
+A B2B prospecting system: it organises leads in a funnel and runs WhatsApp sales conversations with AI assistance, under
+an operator's control. The AI writes the text; **the code decides what may be sent, to whom and at what price**.
+
+**Problem it solves:** people who prospect alone lose contacts in spreadsheets, forget follow-ups and reply late. Here a
+lead comes in through CSV, moves through the funnel, gets a rate-limited first contact, and the whole conversation is
+recorded, with a handover to a person whenever needed.
+
+> Personal, single-operator project running on `127.0.0.1` without login. Every name, phone number, price and conversation
+> in this repository is made up. The interface and code comments are in Brazilian Portuguese.
+
+## Screens
+
+Taken with the demo database (`scripts/popular_demo.py`).
+
+![WhatsApp inbox](docs/img/whatsapp.png)
+![Kanban board](docs/img/funil.png)
+![Lead list](docs/img/leads.png)
+![Metrics](docs/img/metricas.png)
 
 ## Architecture
 
-```
-Stage 1 — Search            Active CNPJ by CNAE (Brazilian Federal Revenue via Apify)
-Stage 2 — Validation        Google Places (does it exist? phone/address match?) + site scraping (email / form)
-Stage 3 — Scoring           Lead fit via AI (DeepSeek), from site content and niche
-Stage 4 — Email             First-contact email generation via AI (DeepSeek)
-Stage 5 — Sending           SMTP with a date-based warm-up curve (avoids burning a new domain's reputation)
-Stage 6 — Manual WhatsApp   Generates a wa.me link for manual outreach (no automation)
-Stage 7 — AI WhatsApp       Copilot (suggests, operator approves and sends) or automatic (gateway sends), with a versioned commercial policy
-```
-
-```
-                       CNPJ (name + city + state, via CNAE)
-                                    │
-                          Google Places Text Search
-                                    │
-                does phone OR street match Federal Revenue data?
-                    │ yes                        │ no
-           Google Place Details            discarded
-             extracts "website"        (keeps only Federal Revenue phone)
-                    │
-              has website?
-           │ yes              │ no
-    contact scraper      keeps only the
-   (email / form)        verified phone
+```mermaid
+flowchart LR
+    CSV[Leads CSV] --> IMP[Import] --> DB[(PostgreSQL)]
+    UI[React UI] <--> API[FastAPI] <--> DB
+    DB <--> W[Python worker] <--> LLM[DeepSeek LLM]
+    DB <--> G[Node gateway + Baileys] <--> WA[WhatsApp]
+    DB <--> P[Site previews] --> OP{Operator approves} --> CF[Cloudflare]
 ```
 
-Verification against Federal Revenue data is mandatory: some
-Google Places results are false positives (similar name, different
-address/phone).
+The worker and the gateway never call each other: they communicate through PostgreSQL. The worker never sends, and the
+gateway never decides content.
 
-### Stage 7 — WhatsApp
+## Technical decisions
 
-The most elaborate stage of the pipeline. Three processes coordinated
-through a single Postgres database:
+- **Prices never come from the AI.** The model picks a package; `calcular_orcamento` does the maths from a versioned
+  policy. Any amount in the text that does not match the catalogue or the proposal rejects the reply.
+- **Transactional outbox.** The reply and the state change are saved in one transaction. If the process dies mid-send, the
+  message becomes "uncertain" and is never blindly resent.
+- **Guards run again at send time.** The customer may opt out between generation and sending, so the checks exist in the
+  worker ([guards.py](etapa7_whatsapp/guards.py)) and again in the gateway
+  ([guard.ts](services/whatsapp-gateway/src/guard.ts)).
+- **Customer text is data, not instructions.** Critical rules live in code, out of reach of prompt injection.
+- **Funnel concurrency.** The UI sends the version it saw; the API locks the row and answers `409` if it is stale.
+- **Encrypted WhatsApp session** in the database (AES-256-GCM), with the key kept elsewhere.
 
-| Process | What it does |
-|---|---|
-| **API** (FastAPI) | number authorization, commercial policy, commands, inbox (`/api/v1/whatsapp/*`) |
-| **Worker** (Python) | ingests events, decides conversation scope, calls the LLM (DeepSeek) and writes the output |
-| **Gateway** (Node + Baileys) | WhatsApp session, raw events, sends the outbound queue |
+## WhatsApp: unofficial integration and anti-spam protections
 
-Design highlights:
+The gateway uses [Baileys](https://github.com/WhiskeySockets/Baileys), an **unofficial** library that connects like
+WhatsApp Web. It is neither affiliated with nor approved by Meta; using it may breach WhatsApp's terms and get the number
+banned. The proper route for commercial use is the official WhatsApp Business Platform.
 
-- **Copilot mode by default**: the model only *suggests* a reply; a
-  human reviews it, edits if needed, and sends it manually through
-  their own WhatsApp. Automatic mode (the gateway sends directly) is
-  opt-in and policy-driven, never hardcoded.
-- **Price never comes from the language model.** The LLM picks a
-  package and add-ons; the final value is always computed by a
-  separate module, and any price that shows up in the generated text
-  is validated against that module before going out — if it doesn't
-  match, the reply is discarded and the conversation escalates to a
-  human.
-- **Explicit per-number authorization**: the system never starts
-  automated contact without an operator authorizing that phone number;
-  changing the registered phone number doesn't inherit authorization.
-- **Content guardrails**: business hours, daily new-contact limit,
-  discount limit, "I already paid" never turns into payment
-  confirmation (there's no such field), acceptance gets recorded but
-  contract/payment stay outside the system.
-- **Local kill switch** (a `PAUSA` file in `services/whatsapp-gateway/`)
-  stops automated sending without depending on the API being up.
+This project is not meant for bulk messaging:
 
-More operational detail in [`docs/whatsapp-etapa7.md`](docs/whatsapp-etapa7.md)
-(Portuguese).
+- **Per-number authorization:** nothing starts until the operator authorizes that phone number.
+- **Opt-out:** blocks the contact on every connected number and cancels queued messages.
+- **Limits:** new contacts per day (10 in the example policy), interval between them, messages per minute, replies per
+  conversation, and business hours.
+- **Copilot by default:** the AI only suggests and the operator sends. Automatic sending must be enabled in the policy.
+- **Emergency stop** in the UI and through a local file, which works even when the API is down.
+- **Safe mode:** if WhatsApp signals rate limiting, first contacts stop; after the third signal only the operator can resume.
 
-#### Commercial policy
+These limits reduce abuse but do not guarantee compliance: consent and data protection are the operator's responsibility.
 
-`etapa7_whatsapp/politica.py` defines the commercial policy — packages,
-prices, discount rules and budget calculation — following the
-interface documented in
-[`etapa7_whatsapp/politica.example.py`](etapa7_whatsapp/politica.example.py)
-(function signatures, what each one must do and guarantee). To use
-stage 7, copy the example to `politica.py` and implement your own
-business policy; the conversation prompt text follows the same model,
-in `etapa7_whatsapp/roteiro.py` (see `roteiro.example.py`). Stage 7 is
-registered in the API when that module is
-present; everything else (leads, Kanban, map, metrics, export) does not
-depend on it.
+## Tests
 
-## Web interface
+[GitHub Actions](.github/workflows/testes.yml) runs everything without secrets, using fakes for WhatsApp and the LLM: 634
+Python tests, 60 gateway tests and 37 browser tests (Playwright). Tests refuse any database whose name does not end in `_test`.
 
-A screen over the same database to track the funnel: filterable list,
-Kanban by stage, map of geolocated leads, conversion metrics by
-niche/city, and export (CSV/XLSX). Details in
-[`docs/web-interface.md`](docs/web-interface.md) (Portuguese).
+## Run the UI with made-up data
 
-## Tech stack
-
-| Layer | Technology |
-|---|---|
-| Main language | Python 3.11 |
-| API | FastAPI |
-| Database | PostgreSQL + SQLAlchemy + Alembic (migrations) |
-| Frontend | React + TypeScript + Vite |
-| WhatsApp | Node.js + Baileys (unofficial WhatsApp Web library) |
-| AI | DeepSeek (scoring, email generation, WhatsApp conversation) |
-| Company discovery | Apify (CNPJ scraping actor) |
-| Location verification | Google Places API |
-| Site scraping | Playwright (fallback for JS-heavy sites) |
-| Production processes | PM2 (API + worker + gateway) |
-| Tests | pytest (unit + integration + e2e with Playwright) |
-
-## Running locally
+Requires Python 3.11, Node 22 and PostgreSQL 16. No WhatsApp or AI key needed.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-playwright install chromium
-cp .env.example .env        # fill in the variables (see table below)
-alembic upgrade head
+cp etapa7_whatsapp/politica.example.py etapa7_whatsapp/politica.py
+cp etapa7_whatsapp/roteiro.example.py etapa7_whatsapp/roteiro.py
+(cd web && npm ci && npm run build)
+
+createdb sales_engine_demo
+export DATABASE_URL=postgresql+psycopg2://user:password@127.0.0.1:5432/sales_engine_demo
+python -m scripts.popular_demo          # drops and recreates the tables; only accepts databases ending in _demo
+uvicorn api.app:app --host 127.0.0.1 --port 8010
 ```
 
-### Environment variables (`.env`)
+## Limitations
 
-| Variable | Description |
-|---|---|
-| `DATABASE_URL` | Postgres connection string |
-| `APIFY_TOKEN` | Apify account token (CNPJ actor) |
-| `GOOGLE_PLACES_API_KEY` | Places API (Text Search + Place Details) |
-| `DEEPSEEK_API_KEY` | Scoring, email and WhatsApp conversation |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | Email sending (stage 5) |
-| `WARMUP_START_DATE` | Date of the first real send; drives the warm-up curve |
-| `WHATSAPP_AUTH_KEY` | Key that encrypts the WhatsApp session in the database |
-| `WHATSAPP_NOTIFICACAO_OPERADOR` | WhatsApp number that receives the deal-acceptance notice |
+- No login or access control: only safe on `127.0.0.1`.
+- Baileys may break when WhatsApp changes, and the number may be banned.
+- Validation covers price, discount, deadline and format; a poor reply that follows the rules can still get through.
+- The operation scripts (PM2, desktop app) target Windows.
+- The policy and script used in practice are private; this repository ships working, fictitious examples.
 
-### Stages 1–2 (discovery and validation)
-
-```bash
-python main.py
-```
-
-1. Syncs the niches defined in `config/nichos.yaml`.
-2. Fetches active companies by CNAE via Apify and inserts the new ones
-   (deduped by CNPJ). Apify's free plan caps at 100 items per actor
-   run — for larger volumes, use
-   `CnpjClient.buscar_por_cnae_paginado`, which paginates by state.
-3. For every company without a validation record: Google Places +
-   verification, and contact scraping if a confirmed website exists.
-
-### Stages 3–5 (scoring, email, sending)
-
-Run by their own modules, outside of `main.py`:
-
-```bash
-python -m etapa3_scoring.scoring
-python -m etapa4_email.email_writer
-python -m etapa5_envio.smtp_sender
-```
-
-### Stage 6 — manual WhatsApp links
-
-```bash
-python -m etapa6_whatsapp.gerar_links --amostra 5
-```
-
-### Stage 7 — AI WhatsApp
-
-```bash
-# API
-uvicorn api.app:app --host 127.0.0.1 --port 8000
-
-# Worker
-python -m etapa7_whatsapp.worker
-
-# Gateway (once: npm install)
-cd services/whatsapp-gateway && npm install && npm run build && npm start
-```
-
-Or all three at once via PM2 — see [`docs/pm2.md`](docs/pm2.md)
-(Portuguese).
-
-### Web interface
-
-```bash
-cd web && npm install && npm run build
-uvicorn api.app:app --host 127.0.0.1 --port 8000
-```
-
-### Tests
-
-```bash
-pytest                 # unit + integration (stages 1–6, leads/Kanban/map/metrics/export API)
-pytest tests/e2e        # end-to-end with Playwright (boots the web interface)
-```
-
-## Structure
-
-```
-sales-engine/
-├── config/
-│   └── nichos.yaml          # pain points, sales arguments and tone per niche
-├── db/
-│   └── models.py            # SQLAlchemy schema (Postgres)
-├── migrations/               # Alembic
-├── etapa1_busca/             # Apify (CNPJ by CNAE)
-├── etapa2_validacao/         # Google Places + contact scraping
-├── etapa3_scoring/           # lead fit via AI
-├── etapa4_email/             # first-contact email generation
-├── etapa5_envio/             # SMTP with warm-up
-├── etapa6_whatsapp/          # manual wa.me links
-├── etapa7_whatsapp/          # AI WhatsApp copilot/automation
-│   ├── politica.example.py  # commercial-policy interface (implemented in politica.py)
-│   └── roteiro.example.py   # conversation-prompt interface (implemented in roteiro.py)
-├── services/whatsapp-gateway/  # Node + Baileys gateway
-├── api/                       # FastAPI
-├── web/                       # React + TypeScript
-├── maintenance/               # maintenance scripts (geolocation, additional prospecting)
-└── main.py                    # stages 1–2 orchestrator
-```
+[MIT](LICENSE) licensed.

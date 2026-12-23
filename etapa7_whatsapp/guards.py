@@ -7,6 +7,7 @@ instante do envio: uma resposta gerada antes de uma revogação/pausa nunca sai 
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -17,10 +18,12 @@ from sqlalchemy.orm import Session
 from api.persistence.whatsapp_models import (
     WhatsappAutorizacao, WhatsappConta, WhatsappConversa, WhatsappOutbox, WhatsappSupressao,
 )
+from etapa7_whatsapp import modo_seguro
 from etapa7_whatsapp.horario import dentro_da_janela, proximo_inicio
 from etapa7_whatsapp.politica import politica_ativa
 
 ENVIADOS = ("envio_em_andamento", "aceita", "entregue", "lida")
+NAO_SAIRAM = ("cancelado", "falhou", "incerto")
 
 
 @dataclass
@@ -35,8 +38,38 @@ class Veredito:
         return self.acao == "enviar"
 
 
+def _limites_do_numero(limites_politica: dict, conta) -> dict:
+    """Mesma regra de servico.limites_efetivos (sem importar o serviço, que importa este módulo)."""
+    proprios = {k: v for k, v in (getattr(conta, "limites", None) or {}).items()
+                if k in ("novos_contatos_dia", "intervalo_primeiros_contatos_seg", "intervalo_primeiros_contatos_max_seg") and v}
+    return {**limites_politica, **proprios}
+
+
 def agora_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def intervalo_sorteado(lim: dict, semente: int) -> timedelta:
+    """Intervalo entre primeiros contatos sorteado entre o mínimo e o máximo da política. A semente (id do job/outbox) deixa
+    o sorteio estável: cada item adiado volta sempre para o mesmo horário, sem empurrar a fila a cada nova checagem."""
+    minimo = int(lim["intervalo_primeiros_contatos_seg"])
+    maximo = max(minimo, int(lim.get("intervalo_primeiros_contatos_max_seg") or 2 * minimo))
+    return timedelta(seconds=minimo + random.Random(semente).random() * (maximo - minimo))
+
+
+def ultimo_primeiro_contato(session: Session, conta_id: int) -> datetime | None:
+    """Horário do primeiro contato mais recente: o já enviado ou o que está na fila esperando a vez (pelo agendamento)."""
+    enviado = session.execute(
+        select(func.max(WhatsappOutbox.enviado_em)).where(
+            WhatsappOutbox.conta_id == conta_id, WhatsappOutbox.primeiro_contato.is_(True), WhatsappOutbox.status.in_(ENVIADOS)
+        )
+    ).scalar_one()
+    na_fila = session.execute(
+        select(func.max(WhatsappOutbox.agendado_para)).where(
+            WhatsappOutbox.conta_id == conta_id, WhatsappOutbox.primeiro_contato.is_(True), WhatsappOutbox.status == "aguardando_envio"
+        )
+    ).scalar_one()
+    return max((t for t in (enviado, na_fila) if t is not None), default=None)
 
 
 def autorizacao_ativa(session: Session, conta_id: int, contato_id: int, agora: datetime) -> WhatsappAutorizacao | None:
@@ -57,9 +90,9 @@ def autorizacao_ativa(session: Session, conta_id: int, contato_id: int, agora: d
 
 
 def suprimido(session: Session, conta_id: int, contato_id: int) -> bool:
-    return session.execute(
-        select(WhatsappSupressao.id).where(WhatsappSupressao.conta_id == conta_id, WhatsappSupressao.contato_id == contato_id)
-    ).first() is not None
+    """Bloqueio vale para TODOS os seus números: quem pediu para parar não recebe nada de nenhum deles.
+    (`conta_id` fica na assinatura por compatibilidade; o bloqueio é do contato.)"""
+    return session.execute(select(WhatsappSupressao.id).where(WhatsappSupressao.contato_id == contato_id)).first() is not None
 
 
 def avaliar_outbox(session: Session, outbox: WhatsappOutbox, agora: datetime | None = None) -> Veredito:
@@ -90,11 +123,11 @@ def avaliar_outbox(session: Session, outbox: WhatsappOutbox, agora: datetime | N
         pol = politica_ativa(session)
         if outbox.versao_politica != pol.versao:
             return Veredito("cancelar", "politica_mudou")
-        lim = pol.config["limites"]
+        lim = _limites_do_numero(pol.config["limites"], conta)
         if not dentro_da_janela(agora, conta.timezone, lim):
             return Veredito("adiar", "fora_do_horario", proximo_inicio(agora, conta.timezone, lim))
     else:
-        lim = politica_ativa(session).config["limites"]
+        lim = _limites_do_numero(politica_ativa(session).config["limites"], conta)
 
     # Limites de saída da conta (valem para IA e operador: protegem o número).
     ultimo_min = session.execute(
@@ -106,9 +139,20 @@ def avaliar_outbox(session: Session, outbox: WhatsappOutbox, agora: datetime | N
     if ultimo_min >= lim["saidas_por_minuto"]:
         return Veredito("adiar", "limite_saidas_por_minuto", agora + timedelta(seconds=15))
 
+    if outbox.grupo is not None and (outbox.parte or 1) > 1:
+        # Balões de uma resposta saem em ordem: nunca o 2º sem o 1º.
+        anteriores = session.execute(
+            select(WhatsappOutbox.status).where(WhatsappOutbox.grupo == outbox.grupo, WhatsappOutbox.parte < outbox.parte)
+        ).scalars().all()
+        if any(st in NAO_SAIRAM for st in anteriores):
+            return Veredito("cancelar", "balao_anterior_nao_saiu")
+        if any(st not in ENVIADOS for st in anteriores):
+            return Veredito("adiar", "aguardando_balao_anterior", agora + timedelta(seconds=5))
+
     if ia and not outbox.primeiro_contato:
+        # Conta RESPOSTAS, não balões: uma resposta em 3 balões vale 1.
         na_hora = session.execute(
-            select(func.count()).select_from(WhatsappOutbox).where(
+            select(func.count(func.distinct(func.coalesce(WhatsappOutbox.grupo, WhatsappOutbox.id)))).select_from(WhatsappOutbox).where(
                 WhatsappOutbox.conversa_id == conversa.id, WhatsappOutbox.autoria == "ia",
                 WhatsappOutbox.status.in_(ENVIADOS), WhatsappOutbox.enviado_em > agora - timedelta(hours=1),
             )
@@ -117,6 +161,10 @@ def avaliar_outbox(session: Session, outbox: WhatsappOutbox, agora: datetime | N
             return Veredito("cancelar", "limite_respostas_hora", pausar_conversa=True)
 
     if ia and outbox.primeiro_contato:
+        seguro = modo_seguro.estado(session, conta.id)
+        if seguro.segurando(agora):
+            return Veredito("adiar", "modo_seguro" if seguro.parado else "whatsapp_pediu_calma",
+                            agora + modo_seguro.ESPERA if seguro.parado else seguro.ate)
         zona = ZoneInfo(conta.timezone)
         inicio_dia = agora.astimezone(zona).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         hoje = session.execute(
@@ -133,6 +181,6 @@ def avaliar_outbox(session: Session, outbox: WhatsappOutbox, agora: datetime | N
                 WhatsappOutbox.conta_id == conta.id, WhatsappOutbox.primeiro_contato.is_(True), WhatsappOutbox.status.in_(ENVIADOS)
             )
         ).scalar_one()
-        if ultimo is not None and agora < ultimo + timedelta(seconds=lim["intervalo_primeiros_contatos_seg"]):
-            return Veredito("adiar", "intervalo_entre_primeiros_contatos", ultimo + timedelta(seconds=lim["intervalo_primeiros_contatos_seg"]))
+        if ultimo is not None and agora < ultimo + intervalo_sorteado(lim, outbox.id):
+            return Veredito("adiar", "intervalo_entre_primeiros_contatos", ultimo + intervalo_sorteado(lim, outbox.id))
     return Veredito("enviar")

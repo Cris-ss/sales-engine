@@ -1,5 +1,5 @@
 """Scraper de contato: extrai email e/ou URL de formulário de contato de
-um website já confirmado pela etapa2_validacao/places_discovery.py.
+um website já confirmado pela etapa2_validacao/busca de site (DuckDuckGo ou fonte do lead).
 
 Estratégia (inspirada na abordagem do omkarcloud/website-email-contact-scraper,
 sem reuso de código):

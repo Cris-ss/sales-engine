@@ -2,29 +2,32 @@ import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { erroSeguro, transacao } from "./db.js";
 import { avaliarEnvio } from "./guard.js";
+import { ehPedidoDeCalma, registrarPedidoDeCalma } from "./modoSeguro.js";
 import { NaoEnviado, type Transport } from "./transport.js";
 
 const ERROS_PARA_PAUSAR = 5;
 
 export interface OpcoesEnvio {
   /** Injetável nos testes. Padrão: `atrasoDeDigitacaoMs`. */
-  atraso?: (texto: string, primeiroContato: boolean) => number;
+  atraso?: (texto: string, primeiroContato: boolean, parte?: number) => number;
   dormir?: (ms: number) => Promise<void>;
 }
 
 const dormirDeVerdade = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
- * Ritmo de resposta da IA: tempo de leitura + digitação a ~40 caracteres/segundo, com variação de ±15%,
- * piso de 4 s e teto de 25 s. Leitura: 2,5 s numa resposta (1 s no primeiro contato, que não responde a nada).
- * Exemplos: 100 caracteres ≈ 5 s; 300 caracteres ≈ 10 s; 1000 caracteres → teto de 25 s.
+ * Ritmo de resposta da IA: tempo de leitura + digitação a ~8 caracteres/segundo (ritmo de quem digita no celular), com
+ * variação de ±15%, piso de 6 s e teto de 40 s. Leitura: 2,5 s numa resposta (1 s no primeiro contato, que não responde a nada).
+ * Exemplos: 60 caracteres ≈ 10 s; 100 caracteres ≈ 15 s; 300 caracteres ou mais → teto de 40 s.
+ * Balões seguintes da mesma resposta (parte > 1): sem tempo de leitura e piso de 5 s, como quem continua digitando.
  * É só ritmo de conversa, sem qualquer tentativa de disfarce.
  */
-export function atrasoDeDigitacaoMs(texto: string, primeiroContato: boolean, aleatorio: () => number = Math.random): number {
-  const leitura = primeiroContato ? 1000 : 2500;
-  const digitando = (texto.length / 40) * 1000;
+export function atrasoDeDigitacaoMs(texto: string, primeiroContato: boolean, aleatorio: () => number = Math.random, parte = 1): number {
+  const continuacao = parte > 1;
+  const leitura = continuacao ? 0 : primeiroContato ? 1000 : 2500;
+  const digitando = (texto.length / 8) * 1000;
   const variacao = 0.85 + aleatorio() * 0.3;
-  return Math.round(Math.min(25_000, Math.max(4_000, (leitura + digitando) * variacao)));
+  return Math.round(Math.min(40_000, Math.max(continuacao ? 5_000 : 6_000, (leitura + digitando) * variacao)));
 }
 
 /** Mesmo formato dos IDs do WhatsApp Web ("3EB0" + 20 hex): gerado ANTES do envio e persistido para reconciliar eco e recibos. */
@@ -59,8 +62,11 @@ export async function processarUmaSaida(
 ): Promise<string> {
   const reivindicada = await transacao(pool, async (c) => {
     const r = await c.query(
-      `SELECT id FROM whatsapp_outbox WHERE conta_id=$1 AND status='aguardando_envio' AND agendado_para <= now()
-         ORDER BY agendado_para, id FOR UPDATE SKIP LOCKED LIMIT 1`, [contaId]);
+      // Balão só entra na fila depois que os anteriores da mesma resposta saíram (ou deixaram de sair).
+      `SELECT o.id FROM whatsapp_outbox o WHERE o.conta_id=$1 AND o.status='aguardando_envio' AND o.agendado_para <= now()
+         AND NOT EXISTS (SELECT 1 FROM whatsapp_outbox p WHERE o.grupo IS NOT NULL AND p.grupo = o.grupo AND p.parte < o.parte
+                           AND p.status IN ('aguardando_envio','envio_em_andamento'))
+         ORDER BY o.agendado_para, o.id FOR UPDATE OF o SKIP LOCKED LIMIT 1`, [contaId]);
     if (!r.rowCount) return "vazio" as const;
     const id: number = r.rows[0].id;
     const v = await avaliarEnvio(c, id, agora);
@@ -105,7 +111,10 @@ export async function processarUmaSaida(
 
     // Ritmo de conversa: só respostas da IA esperam (leitura + digitação). O operador envia na hora.
     if (o.autoria === "ia") {
-      const espera = opcoes.atraso ? opcoes.atraso(o.texto, Boolean(o.primeiro_contato)) : atrasoDeDigitacaoMs(o.texto, Boolean(o.primeiro_contato));
+      const parte = o.parte ?? 1;
+      const espera = opcoes.atraso
+        ? opcoes.atraso(o.texto, Boolean(o.primeiro_contato), parte)
+        : atrasoDeDigitacaoMs(o.texto, Boolean(o.primeiro_contato), Math.random, parte);
       if (espera > 0) {
         await transporte.digitando?.(jid, true);
         await (opcoes.dormir ?? dormirDeVerdade)(espera);
@@ -119,9 +128,13 @@ export async function processarUmaSaida(
       await pool.query("UPDATE whatsapp_messages SET estado_transporte='cancelado' WHERE outbox_id=$1", [outboxId]);
       return "cancelado_na_revalidacao";
     }
-    await transporte.enviarTexto(jid, o.texto, o.provider_msg_id);
+    const efemeroSeg: number | null = (await pool.query("SELECT efemero_seg FROM whatsapp_conversations WHERE id=$1", [o.conversa_id])).rows[0]?.efemero_seg ?? null;
+    await transporte.enviarTexto(jid, o.texto, o.provider_msg_id, { efemeroSeg });
   } catch (e) {
-    if (e instanceof NaoEnviado) { // certeza de que nada saiu: volta para a fila, com espera
+    const calma = ehPedidoDeCalma(e);
+    if (calma) await registrarPedidoDeCalma(pool, contaId, erroSeguro(e));
+    // Sem JID ainda, o erro foi na consulta do número: nada saiu e pode repetir (depois da espera do modo seguro).
+    if (e instanceof NaoEnviado || (calma && !jid)) { // certeza de que nada saiu: volta para a fila, com espera
       await pool.query(
         `UPDATE whatsapp_outbox SET status='aguardando_envio', erro=$2, agendado_para = now() + make_interval(secs => 30 * tentativas) WHERE id=$1`, [outboxId, erroSeguro(e)]);
       await pool.query("UPDATE whatsapp_messages SET estado_transporte='aguardando_envio', provider_msg_id=NULL WHERE outbox_id=$1", [outboxId]);

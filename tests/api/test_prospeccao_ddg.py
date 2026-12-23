@@ -15,10 +15,19 @@ def test_criar_lote_nao_altera_dados_existentes(client, fab, db):
     validacao_antes = db.query(Validacao).filter_by(empresa_id=empresa.id).one()
     db.commit()
 
-    resposta = client.post("/api/v1/prospeccoes", json={"nicho_id": fab.nicho_c.id, "uf": "pr", "fonte": "apify", "limite": 10, "confirmar": True})
+    resposta = client.post("/api/v1/prospeccoes", json={
+        "nicho_id": fab.nicho_c.id, "uf": "pr", "fonte": "osm", "cidade": "Cidade Exemplo", "raio_km": 5, "limite": 10, "confirmar": True,
+    })
     assert resposta.status_code == 201
     assert db.get(Validacao, validacao_antes.id).site_url == "https://legado.example"
     assert db.query(ValidacaoSiteDdg).count() == 0
+
+
+def test_lote_apify_receita_foi_removido(client, fab, db):
+    db.commit()
+    resposta = client.post("/api/v1/prospeccoes", json={"nicho_id": fab.nicho_c.id, "uf": "PR", "fonte": "apify", "limite": 10, "confirmar": True})
+    assert resposta.status_code == 422
+    assert client.get("/api/v1/prospeccoes").json() == []
 
 
 def test_lote_osm_exige_cidade_e_raio(client, fab, db):
@@ -40,7 +49,11 @@ def test_lote_google_places_e_recusado_e_nada_e_criado(client, fab, db):
     assert client.get("/api/v1/prospeccoes").json() == []
 
 
-def test_autocomplete_de_cidades(client):
+def test_autocomplete_de_cidades(client, monkeypatch):
+    from api.services import cidade_service
+    cidades = [{"nome": n, "uf": uf, "rotulo": f"{n}, {uf}", "latitude": 0.0, "longitude": 0.0, "capital": False}
+               for n, uf in (("Campinas", "SP"), ("Campinas do Sul", "RS"), ("Curitiba", "PR"))]
+    monkeypatch.setattr(cidade_service, "_municipios", lambda: cidades)  # sem depender do arquivo do IBGE baixado
     resposta = client.get("/api/v1/prospeccoes/cidades", params={"q": "campinas"})
     assert resposta.status_code == 200
     cidade = next(item for item in resposta.json() if item["nome"] == "Campinas")

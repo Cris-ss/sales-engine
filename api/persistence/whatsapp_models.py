@@ -33,6 +33,8 @@ class WhatsappConta(Base):
 
     id = Column(Integer, primary_key=True)
     numero = Column(String(20))
+    apelido = Column(String(60))  # como o operador chama o número ("Principal", "Chip 2"...)
+    usar_para_abordagem = Column(Boolean, nullable=False, server_default=text("true"))  # entra na distribuição da fila
     estado = Column(String(30), nullable=False, server_default="desconectado")
     comando_pendente = Column(String(20))  # conectar | desconectar (API -> gateway)
     qr_atual = Column(Text)  # transitório: sobrescrito e apagado ao conectar; nunca logado
@@ -43,7 +45,7 @@ class WhatsappConta(Base):
     gateway_lease_id = Column(String(64))
     gateway_lease_ate = Column(_agora())
     timezone = Column(String(60), nullable=False, server_default="America/Sao_Paulo")
-    limites = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    limites = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))  # o que este número sobrescreve da política
     erros_consecutivos = Column(Integer, nullable=False, server_default="0")
     criado_em = Column(_agora(), server_default=func.now(), nullable=False)
 
@@ -141,6 +143,8 @@ class WhatsappConversa(Base):
     motivo_escalada = Column(Text)
     ultima_recebida_em = Column(_agora())
     ultima_enviada_em = Column(_agora())
+    # Mensagens temporárias ligadas neste chat (segundos; 0/None = desligadas). Gravado pelo gateway; o envio segue igual.
+    efemero_seg = Column(Integer)
     versao = Column(Integer, nullable=False, server_default="1")
     resumo = Column(Text)
     resumo_ate_msg_id = Column(Integer)
@@ -272,12 +276,17 @@ class WhatsappOutbox(Base):
     lease_ate = Column(_agora())
     provider_msg_id = Column(String(120))
     mensagem_id = Column(Integer)
+    # Resposta dividida em balões: todos os balões levam `grupo` = id do 1º balão e `parte` = 1..N, saindo em ordem.
+    # Nulos = mensagem de um balão só. Os limites por resposta contam o grupo uma vez.
+    grupo = Column(Integer)
+    parte = Column(Integer)
     erro = Column(Text)
     criado_em = Column(_agora(), server_default=func.now(), nullable=False)
     enviado_em = Column(_agora())
 
     __table_args__ = (
         CheckConstraint("status IN ('" + "','".join(ESTADOS_OUTBOX) + "')", name="ck_wa_outbox_status"),
+        Index("ix_wa_outbox_grupo", "grupo", "parte"),
         Index("ix_wa_outbox_pronta", "status", "agendado_para"),
     )
 
@@ -409,4 +418,41 @@ class EmpresaTelefoneManual(Base):
     __table_args__ = (
         UniqueConstraint("empresa_id", "telefone", name="uq_empresa_telefone_manual"),
         CheckConstraint("campo IN ('telefone1','telefone2')", name="ck_empresa_telefone_manual_campo"),
+    )
+
+
+ESTADOS_PREVIA = ("pendente", "gerando", "pronta", "aprovada", "enviada", "descartada", "erro")
+
+
+class SitePrevia(Base):
+    """Prévia do site de um lead: pedida na conversa, gerada pelo Claude Code (assinatura), aprovada pelo operador e só então
+    publicada e enviada. Nada sai para o cliente sem `aprovada`."""
+
+    __tablename__ = "site_previas"
+
+    id = Column(Integer, primary_key=True)
+    conversa_id = Column(Integer, ForeignKey("whatsapp_conversations.id", ondelete="CASCADE"), nullable=False)
+    empresa_id = Column(Integer, ForeignKey("empresas.id", ondelete="SET NULL"))
+    status = Column(String(12), nullable=False, server_default="pendente")
+    briefing = Column(Text, nullable=False)          # o que a IA da conversa sabe sobre o lead
+    instrucoes_operador = Column(Text)               # ajustes pedidos no "refazer"
+    html = Column(Text)
+    url = Column(String(300))
+    erro = Column(Text)
+    tentativas = Column(Integer, nullable=False, server_default="0")
+    lease_ate = Column(_agora())
+    enviar_apos = Column(_agora())                   # atraso proposital (como alguém fazendo à mão)
+    criado_em = Column(_agora(), server_default=func.now(), nullable=False)
+    gerada_em = Column(_agora())
+    aprovada_em = Column(_agora())
+    enviada_em = Column(_agora())
+    fora_do_ar_em = Column(_agora())                 # desativada: fora do site publicado, pode ser reativada
+    excluida_em = Column(_agora())                   # excluída do painel (a linha fica para o histórico)
+    referencia_url = Column(String(500))             # design da web em que se inspirou (previa.referencias_web)
+    referencia_nome = Column(String(200))
+    estilo_forcado = Column(String(40))              # escolhido no Refazer: id do catálogo ou "web"; NULL = automático
+
+    __table_args__ = (
+        CheckConstraint("status IN ('" + "','".join(ESTADOS_PREVIA) + "')", name="ck_site_previa_status"),
+        Index("ix_site_previa_status", "status"),
     )

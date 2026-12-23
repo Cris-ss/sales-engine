@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -16,10 +17,12 @@ from api.dependencies import get_session
 from api.errors import ApiError
 from api.persistence.whatsapp_models import (
     AceiteComercial, CONTROLES, DemandaComercial, EmpresaTelefoneManual, PoliticaComercial, PropostaComercial, WhatsappAutorizacao, WhatsappConta, WhatsappContato,
-    WhatsappConversa, WhatsappEventoEntrada, WhatsappJob, WhatsappMensagem, WhatsappNotificacaoOperador, WhatsappOutbox,
+    SitePrevia, WhatsappConversa, WhatsappEventoEntrada, WhatsappJob, WhatsappMensagem, WhatsappNotificacaoOperador, WhatsappOutbox,
 )
 from db.models import Empresa
-from etapa7_whatsapp import servico
+from etapa7_whatsapp import fila as fila_abordagem
+from etapa7_whatsapp import previas as previas_site
+from etapa7_whatsapp import modo_seguro, servico
 from etapa7_whatsapp.bloqueios import bloqueios_da_conversa
 from etapa7_whatsapp.guards import agora_utc, autorizacao_ativa, suprimido
 from etapa7_whatsapp.politica import modo_envio, politica_ativa, publicar_politica, validar_config
@@ -57,6 +60,24 @@ def _primeiros_contatos_hoje(session: Session, conta: WhatsappConta) -> int:
     ).scalar_one()
 
 
+def _numero_dict(session: Session, conta: WhatsappConta) -> dict[str, Any]:
+    """Um dos seus números de WhatsApp: conexão, uso nas abordagens e limite por dia (próprio ou o da política)."""
+    pol = politica_ativa(session)
+    heartbeat = conta.heartbeat_em
+    lim = servico.limites_efetivos(pol.config["limites"], conta)
+    seguro = modo_seguro.estado(session, conta.id)
+    return {
+        "modo_seguro": {"avisos": seguro.avisos, "parado": seguro.parado, "ate": seguro.ate},
+        "id": conta.id, "apelido": conta.apelido or f"Número {conta.id}", "numero": conta.numero, "estado": conta.estado,
+        "gateway_ativo": bool(heartbeat and agora_utc() - heartbeat < timedelta(seconds=30)),
+        "qr_disponivel": bool(conta.qr_atual) and conta.estado == "aguardando_qr",
+        "usar_para_abordagem": conta.usar_para_abordagem,
+        "novos_contatos_dia": int(lim["novos_contatos_dia"]),
+        "limite_proprio": (conta.limites or {}).get("novos_contatos_dia"),
+        "primeiros_contatos_hoje": _primeiros_contatos_hoje(session, conta),
+    }
+
+
 def _conta_dict(session: Session, conta: WhatsappConta) -> dict[str, Any]:
     pol = politica_ativa(session)
     agora = agora_utc()
@@ -70,8 +91,10 @@ def _conta_dict(session: Session, conta: WhatsappConta) -> dict[str, Any]:
         "modo_envio": modo_envio(pol.config),
         "primeiros_contatos_hoje": _primeiros_contatos_hoje(session, conta),
         "aceites_pendentes": session.execute(select(func.count()).select_from(AceiteComercial).where(AceiteComercial.tratado_em.is_(None))).scalar_one(),
-        "sugestoes_pendentes": session.execute(select(func.count()).select_from(WhatsappMensagem).where(WhatsappMensagem.estado_transporte == "sugerida")).scalar_one(),
+        # conversas com sugestão aguardando (uma resposta em 3 balões conta 1)
+        "sugestoes_pendentes": session.execute(select(func.count(func.distinct(WhatsappMensagem.conversa_id))).where(WhatsappMensagem.estado_transporte == "sugerida")).scalar_one(),
         "limites": pol.config["limites"],
+        "numeros": [_numero_dict(session, c) for c in servico.contas(session)],
         "notificacoes_operador": {
             "pendentes": session.execute(select(func.count()).select_from(WhatsappNotificacaoOperador).where(WhatsappNotificacaoOperador.status.in_(("pendente", "enviando")))).scalar_one(),
             "falhas": session.execute(select(func.count()).select_from(WhatsappNotificacaoOperador).where(WhatsappNotificacaoOperador.status == "falhou")).scalar_one(),
@@ -92,9 +115,18 @@ def status(session: Session = Depends(get_session)):
     return _conta_dict(session, conta)
 
 
+def _conta_ou_principal(session: Session, conta_id: Optional[int]) -> WhatsappConta:
+    if conta_id is None:
+        return servico.obter_conta(session)
+    conta = session.get(WhatsappConta, conta_id)
+    if conta is None:
+        raise ApiError(404, "numero_nao_encontrado", "Número inexistente.")
+    return conta
+
+
 @router.get("/qr")
-def qr(session: Session = Depends(get_session)):
-    conta = servico.obter_conta(session)
+def qr(conta_id: Optional[int] = Query(default=None), session: Session = Depends(get_session)):
+    conta = _conta_ou_principal(session, conta_id)
     if conta.estado != "aguardando_qr" or not conta.qr_atual:
         raise ApiError(404, "qr_indisponivel", "Não há QR code aguardando leitura.")
     return {"qr": conta.qr_atual}
@@ -102,6 +134,7 @@ def qr(session: Session = Depends(get_session)):
 
 class ComandoConexao(BaseModel):
     confirmar: bool = False
+    conta_id: Optional[int] = None  # qual número (padrão: o principal)
 
 
 @router.post("/conectar")
@@ -109,7 +142,7 @@ def conectar(corpo: ComandoConexao, session: Session = Depends(get_session)):
     """Pede ao gateway que inicie a sessão. Conecta o WhatsApp REAL: exige confirmação explícita."""
     if not corpo.confirmar:
         raise ApiError(422, "confirmacao_necessaria", "Confirme: isto conecta um número de WhatsApp real ao sistema.")
-    conta = servico.obter_conta(session)
+    conta = _conta_ou_principal(session, corpo.conta_id)
     conta.comando_pendente = "conectar"
     servico.auditar(session, conta.id, OPERADOR, "comando_conectar")
     session.commit()
@@ -117,12 +150,52 @@ def conectar(corpo: ComandoConexao, session: Session = Depends(get_session)):
 
 
 @router.post("/desconectar")
-def desconectar(session: Session = Depends(get_session)):
-    conta = servico.obter_conta(session)
+def desconectar(corpo: Optional[ComandoConexao] = None, session: Session = Depends(get_session)):
+    conta = _conta_ou_principal(session, corpo.conta_id if corpo else None)
     conta.comando_pendente = "desconectar"
     servico.auditar(session, conta.id, OPERADOR, "comando_desconectar")
     session.commit()
     return _conta_dict(session, conta)
+
+
+class NovoNumero(BaseModel):
+    apelido: str = Field(min_length=1, max_length=60)
+
+
+class EdicaoNumero(BaseModel):
+    apelido: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    usar_para_abordagem: Optional[bool] = None
+    novos_contatos_dia: Optional[int] = Field(default=None, ge=1, le=50)
+    limpar_limite: bool = False  # volta a usar o limite da política
+
+
+@router.get("/numeros")
+def numeros(session: Session = Depends(get_session)):
+    itens = [_numero_dict(session, c) for c in servico.contas(session)]
+    session.commit()
+    return {"itens": itens}
+
+
+@router.post("/numeros", status_code=201)
+def numero_novo(corpo: NovoNumero, session: Session = Depends(get_session)):
+    """Cadastra mais um número. Ele só conecta quando você clicar em Conectar e ler o QR com o WhatsApp dele."""
+    conta = _executar(session, lambda: servico.criar_numero(session, corpo.apelido))
+    return _numero_dict(session, conta)
+
+
+@router.patch("/numeros/{conta_id}")
+def numero_editar(conta_id: int, corpo: EdicaoNumero, session: Session = Depends(get_session)):
+    conta = _executar(session, lambda: servico.atualizar_numero(
+        session, conta_id, apelido=corpo.apelido, usar_para_abordagem=corpo.usar_para_abordagem,
+        novos_contatos_dia=corpo.novos_contatos_dia, limpar_limite=corpo.limpar_limite))
+    return _numero_dict(session, conta)
+
+
+@router.post("/numeros/{conta_id}/voltar-a-abordar")
+def numero_voltar_a_abordar(conta_id: int, session: Session = Depends(get_session)):
+    """Libera o modo seguro: o WhatsApp tinha pedido calma e as abordagens deste número estavam paradas."""
+    conta = _executar(session, lambda: fila_abordagem.liberar_modo_seguro(session, conta_id, OPERADOR))
+    return _numero_dict(session, conta)
 
 
 class KillSwitch(BaseModel):
@@ -202,8 +275,8 @@ def do_lead(empresa_id: int, session: Session = Depends(get_session)):
         e164 = servico.normalizar_telefone_e164(bruto)
         if e164 and e164 not in [t["telefone"] for t in telefones]:
             contato = session.execute(select(WhatsappContato).where(WhatsappContato.telefone_e164 == e164)).scalars().first()
-            aut = autorizacao_ativa(session, conta.id, contato.id, agora) if contato else None
             conversa = session.execute(select(WhatsappConversa).where(WhatsappConversa.contato_id == contato.id)).scalars().first() if contato else None
+            aut = autorizacao_ativa(session, conversa.conta_id if conversa else conta.id, contato.id, agora) if contato else None
             telefones.append({
                 "bloqueios": bloqueios_da_conversa(session, conversa) if conversa else [],
                 "telefone": e164, "original": bruto, "origem": "manual_operador" if e164[3:] in manuais else None, "autorizacao": _aut_dict(aut) if aut else None,
@@ -278,13 +351,199 @@ def revogar(autorizacao_id: int, session: Session = Depends(get_session)):
     return _aut_dict(aut)
 
 
+class Confirmacao(BaseModel):
+    confirmar: bool = False
+
+
+@router.post("/conversas/{conversa_id}/bloquear")
+def bloquear_numero(conversa_id: int, corpo: Confirmacao, session: Session = Depends(get_session)):
+    """Bloqueio permanente (supressão): revoga a autorização, cancela tudo que estava pendente e o número nunca mais é contatado."""
+    if not corpo.confirmar:
+        raise ApiError(422, "confirmacao_necessaria", "Confirme: este número nunca mais será contatado pelo sistema.")
+    conversa = session.get(WhatsappConversa, conversa_id)
+    if conversa is None:
+        raise ApiError(404, "conversa_nao_encontrada", "Conversa inexistente.")
+    _executar(session, lambda: servico.suprimir(session, conversa.conta_id, conversa.contato_id, "bloqueado_pelo_operador", "operador"))
+    return {"conversa_id": conversa_id, "suprimido": True}
+
+
+class AtenderEntrada(BaseModel):
+    nome: str = Field(min_length=2, max_length=255)
+    nicho_id: int
+    confirmar: bool = False
+
+
+@router.post("/conversas/{conversa_id}/atender", status_code=201)
+def atender_entrada(conversa_id: int, corpo: AtenderEntrada, session: Session = Depends(get_session)):
+    """Quem te chamou por conta própria: aprova o contato e a IA responde ao que a pessoa já escreveu (modo consultivo)."""
+    if not corpo.confirmar:
+        raise ApiError(422, "confirmacao_necessaria", "Confirme: a IA passa a atender este número.")
+    conversa = _executar(session, lambda: servico.atender_entrada(session, conversa_id, corpo.nome, corpo.nicho_id, OPERADOR))
+    return {"conversa_id": conversa.id, "controle": conversa.controle}
+
+
+# ---------------------------------------------------------------- prévias de site (Claude Code gera, você aprova)
+
+def _previa_dict(session: Session, p: SitePrevia) -> dict:
+    empresa = session.get(Empresa, p.empresa_id) if p.empresa_id else None
+    return {"id": p.id, "conversa_id": p.conversa_id, "status": p.status, "empresa_nome": (empresa.nome_fantasia or empresa.razao_social) if empresa else None,
+            "briefing": p.briefing, "instrucoes_operador": p.instrucoes_operador, "url": p.url, "erro": p.erro, "tem_html": bool(p.html),
+            "criado_em": p.criado_em, "gerada_em": p.gerada_em, "aprovada_em": p.aprovada_em, "enviada_em": p.enviada_em, "enviar_apos": p.enviar_apos,
+            "fora_do_ar_em": p.fora_do_ar_em, "no_ar": previas_site._no_ar(p), "referencia_url": p.referencia_url,
+            "referencia_nome": p.referencia_nome, "estilo_forcado": p.estilo_forcado, **_estilo(session, p)}
+
+
+def _catalogo_desde(session: Session) -> Optional[datetime]:
+    """Quando o catálogo de estilos foi ligado (1ª versão da política com `previa.estilos`)."""
+    for p in session.execute(select(PoliticaComercial).order_by(PoliticaComercial.versao)).scalars():
+        if ((p.config or {}).get("previa") or {}).get("estilos"):
+            return p.criado_em
+    return None
+
+
+def _estilo(session: Session, p: SitePrevia) -> dict:
+    # Prévia gerada antes do catálogo saiu com o estilo único antigo: não mostrar um estilo que ela não tem.
+    desde = _catalogo_desde(session) if p.gerada_em else None
+    if p.gerada_em and (desde is None or p.gerada_em < desde):
+        return {"estilo": None, "estilo_motivo": None}
+    # Inspirada num design achado na web: o estilo do catálogo não se aplica (ou ainda não se sabe qual vai sair).
+    if p.gerada_em and p.referencia_url:
+        return {"estilo": None, "estilo_motivo": None}
+    if not p.gerada_em and previas_site.contexto_referencia(session, p) is not None:
+        return {"estilo": None, "estilo_motivo": "referência da web (busca na hora de gerar)"}
+    nome, _, motivo = previas_site.estilo_escolhido(session, p)
+    return {"estilo": nome, "estilo_motivo": motivo}
+
+
+@router.get("/previas/estilos")
+def previas_estilos():
+    """Os 8 estilos do catálogo, para escolher no Refazer (fiel = reproduz uma referência do Figma com fidelidade)."""
+    from etapa7_whatsapp.estilos_previa import ESTILOS
+    return [{"id": k, "nome": e["nome"], "fiel": bool(e.get("fiel")), "tema": e.get("tema")} for k, e in ESTILOS.items()]
+
+
+@router.get("/previas")
+def previas_listar(session: Session = Depends(get_session)):
+    linhas = session.execute(select(SitePrevia).where(SitePrevia.excluida_em.is_(None)).order_by(SitePrevia.id.desc()).limit(100)).scalars().all()
+    return [_previa_dict(session, p) for p in linhas]
+
+
+@router.get("/previas/{previa_id}/html")
+def previa_html(previa_id: int, session: Session = Depends(get_session)):
+    p = session.get(SitePrevia, previa_id)
+    if p is None or not p.html:
+        raise ApiError(404, "previa_sem_html", "Esta prévia ainda não tem HTML.")
+    # `sandbox` isola o HTML gerado do app: roda numa origem opaca (sem `allow-same-origin`), então os scripts da prévia
+    # (fotos trocando, feixes de luz, animações) funcionam como no site publicado, mas não leem cookies nem chamam a API.
+    # Sem `allow-forms`: nada é enviado por formulário.
+    return HTMLResponse(p.html, headers={"Content-Security-Policy": "sandbox allow-scripts allow-popups", "X-Content-Type-Options": "nosniff"})
+
+
+class RefazerPrevia(BaseModel):
+    instrucoes: str = Field(default="", max_length=2000)  # vazio só vale para "tentar de novo" uma prévia com erro
+    estilo: Optional[str] = Field(default=None, max_length=40)  # None mantém; "auto", "web" ou id do catálogo
+
+
+@router.post("/previas/{previa_id}/aprovar")
+def previa_aprovar(previa_id: int, agora: bool = False, session: Session = Depends(get_session)):
+    """Publica no Cloudflare e libera o envio: respeita o atraso proposital, ou sai já no próximo ciclo com `?agora=true`."""
+    p = _executar(session, lambda: previas_site.aprovar(session, previa_id, OPERADOR, previas_site.publicar_cloudflare, enviar_agora=agora))
+    return _previa_dict(session, p)
+
+
+@router.post("/previas/{previa_id}/enviar-agora")
+def previa_enviar_agora(previa_id: int, session: Session = Depends(get_session)):
+    """Prévia aprovada esperando o horário: sai no próximo ciclo do worker, sem esperar o atraso."""
+    p = _executar(session, lambda: previas_site.enviar_agora(session, previa_id, OPERADOR))
+    return _previa_dict(session, p)
+
+
+@router.post("/previas/{previa_id}/refazer")
+def previa_refazer(previa_id: int, corpo: RefazerPrevia, session: Session = Depends(get_session)):
+    p = _executar(session, lambda: previas_site.refazer(session, previa_id, corpo.instrucoes, OPERADOR, corpo.estilo))
+    return _previa_dict(session, p)
+
+
+@router.post("/previas/{previa_id}/desativar")
+def previa_desativar(previa_id: int, session: Session = Depends(get_session)):
+    """Tira do ar (o link para de abrir). Continua na lista e pode ser reativada no mesmo endereço."""
+    p = _executar(session, lambda: previas_site.desativar(session, previa_id, OPERADOR, previas_site.publicar_cloudflare))
+    return _previa_dict(session, p)
+
+
+@router.post("/previas/{previa_id}/reativar")
+def previa_reativar(previa_id: int, session: Session = Depends(get_session)):
+    p = _executar(session, lambda: previas_site.reativar(session, previa_id, OPERADOR, previas_site.publicar_cloudflare))
+    return _previa_dict(session, p)
+
+
+@router.post("/previas/{previa_id}/excluir")
+def previa_excluir(previa_id: int, session: Session = Depends(get_session)):
+    """Tira do ar (se estiver), guarda uma cópia em portfolio/ e some da lista. A conversa com o cliente não muda."""
+    p = _executar(session, lambda: previas_site.excluir(session, previa_id, OPERADOR, previas_site.publicar_cloudflare))
+    return {"id": p.id, "excluida": True}
+
+
+class PreviasEmLote(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=200)
+    acao: str = Field(pattern="^(desativar|excluir)$")
+
+
+@router.post("/previas/lote")
+def previas_lote(corpo: PreviasEmLote, session: Session = Depends(get_session)):
+    """Desativa ou exclui as prévias selecionadas, com uma publicação só."""
+    return _executar(session, lambda: previas_site.em_lote(session, corpo.ids, corpo.acao, OPERADOR, previas_site.publicar_cloudflare))
+
+
+@router.post("/previas/desativar-todas")
+def previas_desativar_todas(session: Session = Depends(get_session)):
+    """Tira do ar todas as prévias que estão no ar (dá para reativar cada uma depois)."""
+    return _executar(session, lambda: previas_site.desativar_todas(session, OPERADOR, previas_site.publicar_cloudflare))
+
+
+@router.post("/previas/{previa_id}/descartar")
+def previa_descartar(previa_id: int, session: Session = Depends(get_session)):
+    p = _executar(session, lambda: previas_site.descartar(session, previa_id, OPERADOR))
+    return _previa_dict(session, p)
+
+
+# ---------------------------------------------------------------- fila de abordagem (lote, no ritmo da política)
+
+@router.get("/fila")
+def fila(fonte: Optional[str] = Query(default="csv"), session: Session = Depends(get_session)):
+    lim = politica_ativa(session).config["limites"]
+    candidatos, ocultos = fila_abordagem.selecionar(session, fonte or None)
+    return {
+        "candidatos": candidatos,
+        "ocultos": ocultos,  # leads cujo número já teve contato: não entram na fila (com o motivo)
+        "agendados": fila_abordagem.agendados(session),
+        "ritmo": {k: lim[k] for k in ("novos_contatos_dia", "intervalo_primeiros_contatos_seg", "hora_inicio", "hora_fim", "dias_semana")},
+        "max_por_vez": fila_abordagem.MAX_POR_VEZ,
+    }
+
+
+class AgendarFila(BaseModel):
+    empresa_ids: list[int] = Field(min_length=1)
+    confirmar: bool = False
+
+
+@router.post("/fila", status_code=201)
+def fila_agendar(corpo: AgendarFila, session: Session = Depends(get_session)):
+    """Autoriza os números escolhidos e agenda o primeiro contato de cada um no ritmo da política. Cancelar = revogar a autorização."""
+    if not corpo.confirmar:
+        raise ApiError(422, "confirmacao_necessaria", "Confirme: estes números passam a receber a abordagem nos horários agendados.")
+    return {"resultados": _executar(session, lambda: fila_abordagem.agendar(session, corpo.empresa_ids, OPERADOR))}
+
+
 # ---------------------------------------------------------------- caixa de entrada / conversas
 
 def _nome_conversa(session: Session, c: WhatsappConversa) -> dict:
     contato = session.get(WhatsappContato, c.contato_id)
     empresa = session.get(Empresa, c.empresa_id) if c.empresa_id else None
+    conta = session.get(WhatsappConta, c.conta_id)
     return {"contato_nome": contato.nome_exibido if contato else None, "telefone": contato.telefone_e164 if contato else None,
-            "empresa_id": c.empresa_id, "empresa_nome": (empresa.nome_fantasia or empresa.razao_social) if empresa else None}
+            "empresa_id": c.empresa_id, "empresa_nome": (empresa.nome_fantasia or empresa.razao_social) if empresa else None,
+            "conta_id": c.conta_id, "numero_apelido": (conta.apelido or f"Número {conta.id}") if conta else None}
 
 
 @router.get("/conversas")
@@ -292,9 +551,9 @@ def conversas(controle: Optional[str] = Query(default=None), problemas: bool = F
               session: Session = Depends(get_session)):
     if controle is not None and controle not in CONTROLES:
         raise ApiError(422, "filtro_invalido", f"controle inválido: {controle}")
-    conta = servico.obter_conta(session)
+    servico.obter_conta(session)
     session.commit()
-    q = select(WhatsappConversa).where(WhatsappConversa.conta_id == conta.id)
+    q = select(WhatsappConversa)  # todos os seus números (cada conversa diz por qual número veio)
     if controle:
         q = q.where(WhatsappConversa.controle == controle)
     if aceites:
@@ -304,8 +563,11 @@ def conversas(controle: Optional[str] = Query(default=None), problemas: bool = F
         q = q.where(WhatsappConversa.id.in_(select(WhatsappMensagem.conversa_id).where(WhatsappMensagem.estado_transporte == "sugerida")))
     if problemas:  # mensagens com falha ou envio incerto
         q = q.where(WhatsappConversa.id.in_(select(WhatsappOutbox.conversa_id).where(WhatsappOutbox.status.in_(("falhou", "incerto")))))
-    itens = session.execute(q.order_by(WhatsappConversa.ultima_recebida_em.desc().nulls_last(), WhatsappConversa.id.desc()).limit(limite)).scalars().all()
-    resumo = dict(session.execute(select(WhatsappConversa.controle, func.count()).where(WhatsappConversa.conta_id == conta.id).group_by(WhatsappConversa.controle)).all())
+    # Última atividade (recebida OU enviada): conversa que acabou de ser abordada e ainda não teve resposta aparece no
+    # topo, não no fim da lista (senão a abordagem de um chip novo some da caixa de entrada).
+    atividade = func.greatest(WhatsappConversa.ultima_recebida_em, WhatsappConversa.ultima_enviada_em)
+    itens = session.execute(q.order_by(atividade.desc().nulls_last(), WhatsappConversa.id.desc()).limit(limite)).scalars().all()
+    resumo = dict(session.execute(select(WhatsappConversa.controle, func.count()).group_by(WhatsappConversa.controle)).all())
     problemas_n = session.execute(select(func.count(func.distinct(WhatsappOutbox.conversa_id))).where(WhatsappOutbox.status.in_(("falhou", "incerto")))).scalar_one()
     saida = []
     for c in itens:
@@ -317,7 +579,9 @@ def conversas(controle: Optional[str] = Query(default=None), problemas: bool = F
             .where(PropostaComercial.conversa_id == c.id, AceiteComercial.tratado_em.is_(None)).limit(1)).first() is not None
         saida.append({"id": c.id, "controle": c.controle, "bloqueios": bloq, "sugestao_pendente": sug, "aceite_pendente": aceite_pend, "estagio": c.estagio, "motivo_escalada": c.motivo_escalada,
                       "ultima_mensagem": ultima.texto if ultima else None, "ultima_autoria": ultima.autoria if ultima else None,
-                      "ultima_recebida_em": c.ultima_recebida_em, **_nome_conversa(session, c)})
+                      "ultima_estado": ultima.estado_transporte if ultima else None,
+                      "ultima_recebida_em": c.ultima_recebida_em, "ultima_enviada_em": c.ultima_enviada_em,
+                      "previa": (c.estado_comercial or {}).get("previa"), **_nome_conversa(session, c)})
     com_sugestao = session.execute(select(func.count(func.distinct(WhatsappMensagem.conversa_id))).where(WhatsappMensagem.estado_transporte == "sugerida")).scalar_one()
     return {"itens": saida, "resumo": {**{k: 0 for k in CONTROLES}, **resumo, "com_problema": problemas_n, "com_sugestao": com_sugestao,
                                                                                  "com_aceite": session.execute(select(func.count()).select_from(AceiteComercial).where(AceiteComercial.tratado_em.is_(None))).scalar_one()}}
@@ -343,7 +607,8 @@ def conversa(conversa_id: int, session: Session = Depends(get_session)):
                     for a in session.execute(select(AceiteComercial).join(PropostaComercial, AceiteComercial.proposta_id == PropostaComercial.id)
                                              .where(PropostaComercial.conversa_id == c.id).order_by(AceiteComercial.id)).scalars()],
         "sugestoes": [{"id": m.id, "texto": m.texto, "primeiro_contato": bool(((m.meta or {}).get("sugestao") or {}).get("primeiro_contato")),
-                       "acao": ((m.meta or {}).get("sugestao") or {}).get("acao"), "criada_em": m.recebida_em}
+                       "acao": ((m.meta or {}).get("sugestao") or {}).get("acao"), "criada_em": m.recebida_em,
+                       "parte": ((m.meta or {}).get("balao") or {}).get("parte"), "total": ((m.meta or {}).get("balao") or {}).get("total")}
                       for m in msgs if m.estado_transporte == "sugerida"],
         "mensagens": [{"id": m.id, "direcao": m.direcao, "autoria": m.autoria, "tipo": m.tipo, "texto": m.texto,
                        "estado": m.estado_transporte, "origem": m.origem, "em": m.ts_provedor or m.recebida_em} for m in msgs],

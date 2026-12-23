@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import httpx
 
-from etapa2_validacao.duckduckgo_discovery import DuckDuckGoDiscovery
-from etapa2_validacao.places_discovery import DadosCnpj
+from etapa2_validacao.duckduckgo_discovery import DadosCnpj, DuckDuckGoDiscovery
 
 HTML_OK = '<div class="result"><a class="result__a" href="https://www.acme.com.br/">Acme Contabil</a><div class="result__snippet">Acme Contabil site</div></div>'
 DADOS = DadosCnpj("Acme Contabil", "Acme LTDA", "Cidade Exemplo", "PR", None, None, None)

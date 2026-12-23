@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from etapa2_validacao.places_discovery import DadosCnpj
 from etapa2_validacao.website_scraper import USER_AGENT
 
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
@@ -27,6 +26,19 @@ DOMINIOS_NAO_INSTITUCIONAIS = (
     "cnpj.biz", "econodata.com.br", "consultacnpj.com", "reclameaqui.com.br",
 )
 _STOPWORDS = {"ltda", "me", "eireli", "de", "da", "do", "dos", "das", "e"}
+
+
+@dataclass
+class DadosCnpj:
+    """Dados de referência da empresa usados para montar a consulta (nome e localização)."""
+
+    nome_fantasia: str | None
+    razao_social: str
+    municipio: str
+    uf: str
+    logradouro: str | None
+    telefone1: str | None
+    telefone2: str | None = None
 
 
 @dataclass

@@ -51,7 +51,7 @@ export function useCidades(termo: string) {
 export function useCriarLoteProspeccao() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (dados: { nicho_id: number; uf: string; fonte: "osm" | "apify"; cidade?: string; raio_km?: number; limite: number; confirmar: boolean }) => post<LoteProspeccao>("/prospeccoes", dados),
+    mutationFn: (dados: { nicho_id: number; uf: string; fonte: "osm"; cidade?: string; raio_km?: number; limite: number; confirmar: boolean }) => post<LoteProspeccao>("/prospeccoes", dados),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["prospeccoes"] }),
   });
 }

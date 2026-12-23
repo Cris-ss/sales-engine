@@ -1,0 +1,84 @@
+name: testes
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Nenhum segredo é usado: o WhatsApp e o modelo de IA são substituídos por versões falsas nos testes.
+env:
+  DATABASE_URL: postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/sales_engine_test
+  TEST_DATABASE_URL: postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/sales_engine_test
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services: &postgres
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sales_engine_test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - uses: actions/setup-node@v4  # um teste monta o pacote de publicação e exige o npx instalado
+        with: { node-version: 22 }
+      - run: pip install -r requirements.txt
+      - name: Usar a política e o roteiro de demonstração
+        run: |
+          cp etapa7_whatsapp/politica.example.py etapa7_whatsapp/politica.py
+          cp etapa7_whatsapp/roteiro.example.py etapa7_whatsapp/roteiro.py
+      - run: python -m pytest -q --ignore=tests/e2e
+
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services: *postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/whatsapp-gateway/package-lock.json
+      - run: pip install -r requirements.txt
+      - run: python -m scripts.criar_banco_teste
+      - run: npm ci
+        working-directory: services/whatsapp-gateway
+      - run: npm test
+        working-directory: services/whatsapp-gateway
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/sales_engine_test
+
+  interface:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services: *postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: pip install -r requirements.txt
+      - run: playwright install --with-deps chromium
+      - name: Usar a política e o roteiro de demonstração
+        run: |
+          cp etapa7_whatsapp/politica.example.py etapa7_whatsapp/politica.py
+          cp etapa7_whatsapp/roteiro.example.py etapa7_whatsapp/roteiro.py
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: python -m pytest tests/e2e -q

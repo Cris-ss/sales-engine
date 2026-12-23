@@ -47,7 +47,7 @@ class Nicho(Base):
     id = Column(Integer, primary_key=True)
     slug = Column(String(50), unique=True, nullable=False)
     nome = Column(String(120), nullable=False)
-    cnae = Column(String(10), nullable=False)
+    cnae = Column(String(10))  # só nichos legados da Receita; nichos do CSV não têm CNAE
 
     contexto_dores = Column(Text)
     argumentos_venda = Column(Text)
@@ -225,7 +225,8 @@ class FunilStatus(Base):
 
 
 def get_engine(database_url: str):
-    return create_engine(database_url, future=True)
+    # pool_pre_ping: testa a conexão antes de usar; se o Windows/rede derrubou uma conexão parada, abre outra em vez de quebrar.
+    return create_engine(database_url, future=True, pool_pre_ping=True)
 
 
 def get_session_factory(engine):

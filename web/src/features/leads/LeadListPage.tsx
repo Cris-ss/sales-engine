@@ -1,5 +1,7 @@
+import { motion } from "framer-motion";
 import { PAGE_SIZE, useLeads } from "../../api/hooks";
 import { ActiveFilterChips, GlobalFilterBar } from "../../components/GlobalFilterBar";
+import { SPRING_SNAPPY, staggerContainer } from "../../components/motion";
 import { Carregando, ErroBox, Vazio } from "../../components/states";
 import { paramsApi, useFiltros } from "../../lib/filtros";
 import { LeadCard } from "./LeadCard";
@@ -12,7 +14,7 @@ export function LeadPagination({ page, total }: { page: number; total: number })
     <nav className="paginacao" aria-label="Paginação">
       <button className="btn" disabled={page <= 1} onClick={() => setLocal("page", 1)}>« Primeira</button>
       <button className="btn" disabled={page <= 1} onClick={() => setLocal("page", page - 1)}>‹ Anterior</button>
-      <span aria-live="polite">Página {page} de {paginas} · {total.toLocaleString("pt-BR")} leads</span>
+      <span aria-live="polite" className="pag-info">Página {page} de {paginas} · {total.toLocaleString("pt-BR")} leads</span>
       <button className="btn" disabled={page >= paginas} onClick={() => setLocal("page", page + 1)}>Próxima ›</button>
       <button className="btn" disabled={page >= paginas} onClick={() => setLocal("page", paginas)}>Última »</button>
     </nav>
@@ -25,6 +27,19 @@ export function LeadListPage() {
 
   return (
     <>
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">Base comercial</span>
+          <h2 className="page-title">Carteira de Leads</h2>
+        </div>
+        {data && (
+          <div className="page-stat" aria-live="polite">
+            <span className="page-stat-num">{data.total.toLocaleString("pt-BR")}</span>
+            <span className="page-stat-lbl">leads no filtro{isFetching && !isLoading ? " · atualizando…" : ""}</span>
+          </div>
+        )}
+      </div>
+
       <GlobalFilterBar extras />
       <ActiveFilterChips />
       <div className="barra-lista">
@@ -32,8 +47,17 @@ export function LeadListPage() {
           {data ? `${data.total.toLocaleString("pt-BR")} leads` : ""} {isFetching && !isLoading ? "· atualizando…" : ""}
         </span>
         <div role="group" aria-label="Modo de exibição" className="segmentado">
-          <button className={vista === "tabela" ? "ativo" : ""} aria-pressed={vista === "tabela"} onClick={() => setLocal("vista", "tabela")}>Tabela</button>
-          <button className={vista === "cards" ? "ativo" : ""} aria-pressed={vista === "cards"} onClick={() => setLocal("vista", "cards")}>Cards</button>
+          {(["tabela", "cards"] as const).map((m) => (
+            <button
+              key={m}
+              className={vista === m ? "ativo" : ""}
+              aria-pressed={vista === m}
+              onClick={() => setLocal("vista", m)}
+            >
+              {vista === m && <motion.span layoutId="vista-seg-pill" className="seg-bg" transition={SPRING_SNAPPY} aria-hidden="true" />}
+              <span className="seg-txt">{m === "tabela" ? "Tabela" : "Cards"}</span>
+            </button>
+          ))}
         </div>
       </div>
 
@@ -49,7 +73,14 @@ export function LeadListPage() {
           {vista === "tabela" ? (
             <LeadTable itens={data.itens} />
           ) : (
-            <div className="grade-cards">{data.itens.map((l) => <LeadCard key={l.id} lead={l} />)}</div>
+            <motion.div
+              className="grade-cards"
+              variants={staggerContainer}
+              initial="hidden"
+              animate="show"
+            >
+              {data.itens.map((l) => <LeadCard key={l.id} lead={l} />)}
+            </motion.div>
           )}
           <LeadPagination page={data.page} total={data.total} />
         </>

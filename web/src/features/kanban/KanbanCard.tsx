@@ -1,4 +1,5 @@
 import { useDraggable } from "@dnd-kit/core";
+import { GripVertical } from "lucide-react";
 import type { Coluna, LeadResumo, OpcoesFiltros } from "../../api/types";
 import { ChannelBadges, EmailStatusBadge, ScoreBadge, StageBadge } from "../../components/badges";
 import { useFiltros } from "../../lib/filtros";
@@ -23,7 +24,9 @@ export function KanbanCard({ lead, opcoes, onMover, sobreposicao }: Props) {
     >
       <div className="kcard-topo">
         {/* alça de arraste separada: o resto do cartão continua clicável e acessível */}
-        <button className="alca" aria-label={`Arrastar ${titulo(lead.nome)} (ou use o menu "Mover para")`} {...(sobreposicao ? {} : { ...listeners, ...attributes })}>⠿</button>
+        <button className="alca" aria-label={`Arrastar ${titulo(lead.nome)} (ou use o menu "Mover para")`} {...(sobreposicao ? {} : { ...listeners, ...attributes })}>
+          <GripVertical size={13} aria-hidden="true" />
+        </button>
         <button className="link" onClick={() => setLocal("lead", lead.id)}>{titulo(lead.nome)}</button>
       </div>
       <div className="muted">{lead.nicho_nome} · {localidade(lead.municipio, lead.uf)}</div>
